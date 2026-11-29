@@ -10,9 +10,13 @@ All values are integers. Outputs round down; the band fee, the prefix sums and
 the index coefficients round up.
 
 A swap is quoted as a sequence of in-band steps: each step fills its band up to
-the band's holding of the output asset, the fee is charged per step, and the
-remainder moves to the next band. An offer fills only if every step pays and
-every state after a step has a witness.
+the band's holding of the output asset, the fee is charged per step, and a step
+that crosses moves the remainder to the next band. A step that pays nothing ends
+the plan: an offer fills only if every step pays and every state after a step has
+a witness. A state on a band edge has a witness in more than one band, and the
+chain state does not fix which one a trade starts from; there the quote is the
+least that any start which fills pays (:func:`tight_witnesses`,
+:attr:`BandedQuote.edge_state`).
 """
 
 from __future__ import annotations
@@ -348,6 +352,17 @@ def find_witness(ladder: Ladder, a: int, b: int) -> Witness | None:
     return None
 
 
+def tight_witnesses(ladder: Ladder, a: int, b: int) -> tuple[Witness, ...]:
+    """Every band's witness for ``(a, b)``, in band order.
+
+    Off a band edge this is the one witness :func:`find_witness` returns; a state
+    on an edge has one in each band that proves it. :func:`find_witness` returns
+    one of them.
+    """
+    found = (_witness_in_band(ladder, a, b, k) for k in range(ladder.n))
+    return tuple(witness for witness in found if witness is not None)
+
+
 def _seeded_witness(
     ladder: Ladder,
     a: int,
@@ -383,7 +398,8 @@ def directed_witness(
     """The witness a trade in this direction starts from, or ``None``.
 
     On an edge where the band holds none of the output asset, the next band's
-    witness when it admits the same state.
+    witness when it admits the same state. This is for pricing only: a quote
+    never moves to another band after a step that pays nothing.
     """
     if witness is None:
         witness = find_witness(ladder, a, b)
@@ -466,9 +482,11 @@ class _Plan:
 class BandedQuote:
     """A quote across the ladder.
 
-    ``spent`` is the largest part of the offer that fills and ``amount_out`` what
-    it pays; ``steps`` are its in-band steps and ``reserves_after`` the
-    resulting ``(A, B)``.
+    ``spent`` is the largest part of the offer that fills: the plan started from
+    :func:`find_witness` absorbs it with every step paying. ``amount_out`` is the
+    least that any start which fills ``spent`` pays (:func:`tight_witnesses`);
+    ``steps`` are that start's in-band steps and ``reserves_after`` the resulting
+    ``(A, B)``.
     """
 
     amount_out: int
@@ -476,7 +494,22 @@ class BandedQuote:
     bands: tuple[int, ...]
     reserves_after: tuple[int, int]
     steps: tuple[BandedStep, ...] = ()
+    edge_state: bool = False
+    """The state has a witness in more than one band (a band edge).
+
+    The chain state then does not fix which witness a scooper starts from. The
+    quote is the least a start that fills pays; a scooper starting elsewhere may
+    pay a few units more, or may be unable to build the fill, so the order can
+    wait until the reserves or the scooper's state change. An offer quoted as not
+    filling may still be filled by a scooper that starts from another witness.
+    ``False`` for an empty offer and an unpriceable state.
+    """
     _drain: _Plan | None = field(default=None, repr=False, compare=False)
+    _starts: tuple[tuple[Witness, _Plan], ...] = field(
+        default=(),
+        repr=False,
+        compare=False,
+    )
 
 
 def _fill(witness: Witness, band: Band, a_is_input: bool, dx: int, cap: int) -> int:
@@ -514,22 +547,24 @@ def _plan(  # noqa: C901, PLR0912, PLR0915
     dx: int,
     a_is_input: bool,
     resume: _Plan | None = None,
+    start: Witness | None = None,
 ) -> _Plan:
     """The steps for ``dx``; ``left > 0`` when it does not fill.
 
-    ``resume`` is a drain plan from the same state; its steps are reused while
-    ``dx`` outlasts them. ``tail`` is a step that paid but whose end has no
-    witness.
+    ``start`` is the witness the first step starts from, :func:`find_witness`
+    when ``None``. A step that pays nothing ends the plan. ``resume`` is a drain
+    plan from the same state and start; its steps are reused while ``dx``
+    outlasts them. ``tail`` is a step that paid but whose end has no witness.
     """
     steps: list[BandedStep] = []
     marks: list[_Mark] = []
     left = dx
     guard = 2 * ladder.n + 2
-    known: Witness | None = None
-    prefer: int | None = None
-    hint: int | None = None
-    seed: Witness | None = None
+    known: Witness | None = start
+    seed: Witness | None = start
     memo: dict[tuple[int, int], Witness | None] = {}
+    if start is not None:
+        memo[a, b] = start
     if resume is not None:
         for step, mark in zip(resume.steps, resume.marks):
             if left <= step.amount_in:
@@ -540,7 +575,6 @@ def _plan(  # noqa: C901, PLR0912, PLR0915
             a, b = _moved(a, b, a_is_input, step.amount_in, step.amount_out)
         if marks:
             known, guard, seed = marks[-1].after, marks[-1].guard, marks[-1].seed
-            prefer, hint = known.band, known.counter
 
     def lookup(a: int, b: int) -> Witness | None:
         nonlocal seed
@@ -557,21 +591,14 @@ def _plan(  # noqa: C901, PLR0912, PLR0915
             break
         before, known = known, None
         if before is None:
-            if prefer is not None:
-                before = _witness_in_band(ladder, a, b, prefer, near=hint)
-            if before is None:
-                before = lookup(a, b)
+            before = lookup(a, b)
             if before is None:
                 break
         band = ladder.bands[before.band]
         spend = _fill(before, band, a_is_input, left, _capacity(before, a_is_input))
         got = band_output(before, band, a_is_input, spend) if spend > 0 else 0
         if got <= 0:
-            k = _next_band(ladder, before.band, a_is_input)
-            if k is None or k == prefer:
-                break
-            prefer = k
-            continue
+            break
         after_ab = _moved(a, b, a_is_input, spend, got)
         k = _next_band(ladder, before.band, a_is_input) if spend < left else before.band
         after = None
@@ -586,7 +613,7 @@ def _plan(  # noqa: C901, PLR0912, PLR0915
         marks.append(_Mark(after=after, guard=guard, seed=seed))
         left -= spend
         a, b = after_ab
-        prefer, hint, known = after.band, after.counter, after
+        known = after
     return _Plan(tuple(steps), tuple(marks), (a, b), left)
 
 
@@ -602,13 +629,61 @@ def _drain_plan(
     return _plan(ladder, a, b, _LEDGER_MAX, a_is_input)
 
 
+def _start_drains(
+    ladder: Ladder,
+    a: int,
+    b: int,
+    a_is_input: bool,
+    drain: BandedQuote | None,
+    dx: int = _LEDGER_MAX,
+) -> tuple[tuple[Witness, _Plan], ...]:
+    """The witnesses other than :func:`find_witness`'s, each with its plan for ``dx``.
+
+    In band order; a ledger-max ``drain`` carries them.
+    """
+    if drain is not None and drain._drain is not None:
+        return drain._starts
+    cold = find_witness(ladder, a, b)
+    return tuple(
+        (witness, _plan(ladder, a, b, dx, a_is_input, start=witness))
+        for witness in tight_witnesses(ladder, a, b)
+        if cold is None or witness.band != cold.band
+    )
+
+
+def _least(
+    ladder: Ladder,
+    a: int,
+    b: int,
+    a_is_input: bool,
+    dx: int,
+    plan: _Plan,
+    starts: tuple[tuple[Witness, _Plan], ...],
+) -> _Plan:
+    """The plan that pays least for ``dx``: ``plan`` or another start's that fills.
+
+    ``plan`` fills ``dx`` from :func:`find_witness`; ``starts`` are the other
+    witnesses with their drain plans. A tie keeps the earlier plan.
+    """
+    out_side = 1 if a_is_input else 0
+    best, best_kept = plan, plan.reserves_after[out_side]
+    for witness, drain in starts:
+        other = _plan(ladder, a, b, dx, a_is_input, drain, start=witness)
+        if other.left == 0 and other.reserves_after[out_side] > best_kept:
+            best, best_kept = other, other.reserves_after[out_side]
+    return best
+
+
 def _quote(
     a: int,
     b: int,
     a_is_input: bool,
     dx: int,
     plan: _Plan,
+    *,
+    edge_state: bool,
     drain: _Plan | None = None,
+    starts: tuple[tuple[Witness, _Plan], ...] = (),
 ) -> BandedQuote:
     a1, b1 = plan.reserves_after
     return BandedQuote(
@@ -617,7 +692,9 @@ def _quote(
         bands=tuple(step.witness.band for step in plan.steps),
         reserves_after=(a1, b1),
         steps=plan.steps,
+        edge_state=edge_state,
         _drain=drain,
+        _starts=starts,
     )
 
 
@@ -632,6 +709,8 @@ def banded_quote(
 ) -> BandedQuote:
     """The quote for the largest part of ``dx`` that fills.
 
+    The part that fills is decided from :func:`find_witness`'s start; on a band
+    edge its output is the least that any start which fills it pays.
     ``drain`` is a ledger-max quote from the same state and direction, derived
     when ``None``.
     """
@@ -639,20 +718,34 @@ def banded_quote(
         return BandedQuote(amount_out=0, spent=0, bands=(), reserves_after=(a, b))
     if dx >= _LEDGER_MAX:
         raw = _plan(ladder, a, b, dx, a_is_input)
+        starts = _start_drains(ladder, a, b, a_is_input, None, dx)
     else:
         raw = _drain_plan(ladder, a, b, a_is_input, drain)
+        starts = _start_drains(ladder, a, b, a_is_input, drain)
         plan = _plan(ladder, a, b, dx, a_is_input, raw)
         if plan.left == 0:
-            return _quote(a, b, a_is_input, dx, plan)
+            return _quote(
+                a,
+                b,
+                a_is_input,
+                dx,
+                _least(ladder, a, b, a_is_input, dx, plan, starts),
+                edge_state=bool(starts),
+            )
     fill = _fillable(ladder, a, b, a_is_input, dx, raw)
-    keep = raw if dx >= _LEDGER_MAX else None
+    plan = _plan(ladder, a, b, fill, a_is_input, raw)
+    if fill > 0 and plan.left == 0:
+        plan = _least(ladder, a, b, a_is_input, fill, plan, starts)
+    keep = dx >= _LEDGER_MAX
     return _quote(
         a,
         b,
         a_is_input,
         fill,
-        _plan(ladder, a, b, fill, a_is_input, raw),
-        keep,
+        plan,
+        edge_state=bool(starts),
+        drain=raw if keep else None,
+        starts=starts if keep else (),
     )
 
 
@@ -796,9 +889,10 @@ def fillable_input(
 ) -> int:
     """The largest offer of at most ``amount`` that fills, ``0`` if none.
 
-    The offers that fill are not an interval; past a long run of offers that do
-    not, the search bisects and can miss an isolated larger fill. ``drain`` is
-    as in :func:`banded_quote`.
+    An offer fills when the plan started from :func:`find_witness` absorbs it
+    with every step paying. The offers that fill are not an interval; past a
+    long run of offers that do not, the search bisects and can miss an isolated
+    larger fill. ``drain`` is as in :func:`banded_quote`.
     """
     if amount <= 0 or find_witness(ladder, a, b) is None:
         return 0
