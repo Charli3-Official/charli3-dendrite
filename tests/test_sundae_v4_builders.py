@@ -211,13 +211,18 @@ def test_manifest_resolves_the_preview_deployment() -> None:
 
 def test_manifest_resolves_the_mainnet_deployment() -> None:
     deployment = SundaeV4Deployment.for_network("mainnet")
-    assert len(deployment.validators) == 14
+    assert len(deployment.validators) == 16
     assert deployment.base_fee == 1_280_000
     assert deployment.pool_address.encode().startswith("addr1wysundaev4")
     assert deployment.cardano_network == Network.MAINNET
     assert "cs-pool" in deployment.settings
     assert "cs-pool#2" in deployment.settings
     assert deployment.config_token("cs-pool") != deployment.config_token("cs-pool#2")
+    assert deployment.settings["settings"]["tx_hash"].startswith("c6ac6ce3")
+    assert deployment.banded_cl_hash.hex().startswith("5c1ec481")
+    assert deployment.reference("fee_split.withdraw.audited")[0].startswith("ad70bd0e")
+    assert deployment.settings["cl-pool"]["tx_hash"].startswith("75ed8721")
+    assert "oracle.withdraw" not in deployment.validators
 
 
 def test_class_family_defaults_to_mainnet_and_can_switch() -> None:

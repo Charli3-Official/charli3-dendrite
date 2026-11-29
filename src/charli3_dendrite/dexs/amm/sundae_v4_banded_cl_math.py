@@ -1,54 +1,40 @@
 """Exact SundaeSwap V4 banded concentrated-liquidity math.
 
-A banded pool is a ladder of ``N`` contiguous sqrt-price bands. Band ``k`` spans
-``[edge_k, edge_{k+1}]`` where every edge is an exact rational square root of the
-price (asset B per asset A). Each band holds a share ``w_k / W`` of the pool's
-liquidity and prices either as a concentrated-liquidity arc (``curve == 0``) or
-as a constant-sum bin (``curve == 1``). One band is active at a time; a swap
-prices against it and crosses into the next band when it exhausts that band's
-holding of the output asset.
+A banded pool is a ladder of contiguous sqrt-price bands (price = B per A). Each
+band holds a share ``w_k / W`` of the liquidity and prices as a CL arc
+(``curve == 0``) or a constant-sum bin (``curve == 1``). The pool stores only its
+reserves; the witness ``(X, k)``, the ladder counter and the active band, is
+derived from them by the band proof (:func:`is_witness`).
 
-The pool stores no price and no active band. Its state is the reserve pair
-``(A, B)``; the *witness* ``(X, k)`` — the ladder counter (the pool's liquidity
-scale) and the active band — is derived from the reserves on every spend by the
-band proof (:func:`is_witness`), exactly as the on-chain module re-derives it.
+All values are integers. Outputs round down; the band fee, the prefix sums and
+the index coefficients round up.
 
-Every quantity is a Python ``int``. Every division floors in the pool's favour,
-and the ladder-index coefficients round up, so these functions reproduce the
-chain to the base unit; a floating-point quote would not. They target the
-deployed module (``banded_concentrated_liquidity.withdraw``), which reads the
-prefix sums of a band proof from the config's ladder index; recorded preview
-scoops of it replay through them step for step.
-
-A quote is the transcript one scoop executes (:func:`banded_quote`): it threads
-the witness from step to step as the module's transcript walk does, so the
-counter never falls within a scoop and the walk's final boundary stays bounded.
+A swap is quoted as a sequence of in-band steps: each step fills its band up to
+the band's holding of the output asset, the fee is charged per step, and the
+remainder moves to the next band. An offer fills only if every step pays and
+every state after a step has a witness.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
+from dataclasses import field
 
 TWO64 = 1 << 64
 """The ladder index's fixed-point denominator."""
 
 CURVE_CL = 0
-"""``BandSpec.curve``: a concentrated-liquidity arc."""
-
 CURVE_CONSTANT_SUM = 1
-"""``BandSpec.curve``: a constant-sum bin."""
 
 _WITNESS_SCAN = 2
-"""How far around the achievable prefix's end the full band proof is checked."""
-
+_SLACK = 4
 _COUNTER_CEILING = 1 << 80
-"""An upper bound on any ladder counter: the search's doubling stops here."""
-
 _LEDGER_MAX = (1 << 64) - 1
-"""The largest ledger quantity: the offer a drain quote makes."""
+_DESCENT = 64
 
 Edge = tuple[int, int]
-"""A sqrt-price edge ``p / q`` as ``(p, q)``, both positive."""
+"""A sqrt-price edge ``p / q`` as ``(p, q)``."""
 
 Fee = tuple[int, int]
 """A fee rate ``num / den``."""
@@ -56,11 +42,9 @@ Fee = tuple[int, int]
 
 @dataclass(frozen=True)
 class Band:
-    """One band of the ladder: its edges, weight, curve and the two fees.
+    """One band: its edges, weight, curve and fees.
 
-    ``lo`` and ``hi`` are the band's lower and upper sqrt-price edges;
-    ``fee_sell`` is charged when the trade sells A (A is the input, the price
-    falls) and ``fee_buy`` when it buys A (B is the input, the price rises).
+    ``fee_sell`` applies when A is the input, ``fee_buy`` when B is.
     """
 
     lo: Edge
@@ -72,24 +56,18 @@ class Band:
 
     @property
     def d(self) -> int:
-        """``D = p_hi * q_lo - p_lo * q_hi``: positive exactly when ``lo < hi``."""
+        """``p_hi * q_lo - p_lo * q_hi``."""
         (p0, q0), (p1, q1) = self.lo, self.hi
         return p1 * q0 - p0 * q1
 
     def fee(self, a_is_input: bool) -> Fee:
-        """The fee the band charges for a trade in this direction."""
+        """The fee for a trade in this direction."""
         return self.fee_sell if a_is_input else self.fee_buy
 
 
 @dataclass(frozen=True)
 class BandState:
-    """Band ``k`` of a ladder at counter ``X``: what the on-chain step derives.
-
-    ``ca`` is the A held by the bands above ``k`` and ``cb`` the B held by the
-    bands below it (both from the ladder index, rounded up); ``liquidity`` is
-    the band's own ``L = floor(w_k * X / W)``; ``a_sat`` / ``b_sat`` are its
-    saturation constants, the most A (B) it can hold.
-    """
+    """Band ``k`` at a counter: prefix sums, liquidity and saturation constants."""
 
     k: int
     ca: int
@@ -101,10 +79,7 @@ class BandState:
 
 @dataclass(frozen=True)
 class Witness:
-    """The band proof's solution for a reserve pair: ``(X, k)`` and the residuals.
-
-    ``ra`` / ``rb`` are the active band's own holdings, ``A - ca`` and ``B - cb``.
-    """
+    """A band proof solution ``(counter, band)`` and the band's own holdings."""
 
     counter: int
     band: int
@@ -113,32 +88,27 @@ class Witness:
     rb: int
 
 
-def build_index(bands: list[Band], weight_total: int) -> list[tuple[int, int]]:
-    """The ladder index: cumulative saturation coefficients at ``2**64``.
+def _coefficients(band: Band, weight_total: int) -> tuple[int, int]:
+    """Band saturation per unit counter, scaled by ``2**64``."""
+    (p0, q0), (p1, q1) = band.lo, band.hi
+    shared = band.weight * band.d * TWO64
+    return (
+        -(-shared // (weight_total * p0 * p1)),
+        -(-shared // (weight_total * q0 * q1)),
+    )
 
-    Entry ``k`` is ``(sum of coeff_a_i for i > k, sum of coeff_b_i for i < k)``
-    with ``coeff_a_i = ceil(w_i * D_i * 2**64 / (W * p_{i-1} * p_i))`` and
-    ``coeff_b_i = ceil(w_i * D_i * 2**64 / (W * q_{i-1} * q_i))``. Each
-    coefficient rounds **up** on its own, exactly as Create pins it.
-    """
-    ca: list[int] = []
-    cb: list[int] = []
-    for band in bands:
-        (p0, q0), (p1, q1) = band.lo, band.hi
-        shared = band.weight * band.d * TWO64
-        ca.append(-(-shared // (weight_total * p0 * p1)))
-        cb.append(-(-shared // (weight_total * q0 * q1)))
+
+def build_index(bands: list[Band], weight_total: int) -> list[tuple[int, int]]:
+    """The ladder index: cumulative saturation coefficients scaled by ``2**64``."""
+    coefficients = [_coefficients(band, weight_total) for band in bands]
+    ca = [c[0] for c in coefficients]
+    cb = [c[1] for c in coefficients]
     return [(sum(ca[k + 1 :]), sum(cb[:k])) for k in range(len(bands))]
 
 
 @dataclass(frozen=True)
 class Ladder:
-    """A banded ladder as the math sees it: bands, their total weight, the index.
-
-    Build one with :meth:`from_shape` from the config fields (band starts, the
-    closing edge, weights, curves and fees); the index is rebuilt from the
-    shape, never trusted.
-    """
+    """Bands, their total weight and the index rebuilt from them."""
 
     bands: tuple[Band, ...]
     weight_total: int
@@ -155,13 +125,10 @@ class Ladder:
         fees_sell: list[Fee],
         weight_total: int,
     ) -> Ladder:
-        """A ladder from its config fields, validated as the module's Create does.
+        """A ladder from its config fields.
 
         Raises:
-            ValueError: an empty ladder, a non-positive edge, edges that are not
-                strictly increasing, a weight below one, an unknown curve tag, a fee
-                outside ``[0, 1)``, or a ``weight_total`` that is not the weights'
-                sum.
+            ValueError: the fields do not describe a valid ladder.
         """
         n = len(starts)
         if n == 0:
@@ -219,7 +186,7 @@ class Ladder:
         return len(self.bands)
 
     def at(self, counter: int, k: int) -> BandState:
-        """Band ``k``'s derived state at ``counter``."""
+        """Band ``k``'s state at ``counter``."""
         band = self.bands[k]
         (p0, q0), (p1, q1) = band.lo, band.hi
         shared = band.weight * counter * band.d
@@ -235,11 +202,7 @@ class Ladder:
 
 
 def curve_g(band: Band, ra: int, rb: int, liquidity: int) -> int:
-    """The band's curve residual: ``>= 0`` when ``(ra, rb)`` is reachable at ``L``.
-
-    A CL arc is ``(ra*p1 + L*q1) * (rb*q0 + L*p0) - L*L*p1*q0``; a constant-sum bin
-    is ``ra*p0*p1 + rb*q0*q1 - L*D``.
-    """
+    """The band's curve residual; non-negative when ``(ra, rb)`` is reachable."""
     (p0, q0), (p1, q1) = band.lo, band.hi
     if band.curve == CURVE_CL:
         return (ra * p1 + liquidity * q1) * (rb * q0 + liquidity * p0) - (
@@ -249,7 +212,7 @@ def curve_g(band: Band, ra: int, rb: int, liquidity: int) -> int:
 
 
 def achievable(ladder: Ladder, a: int, b: int, counter: int, k: int) -> bool:
-    """P1, P2, P3 and P6 of the band proof: the prefix the bisection searches."""
+    """P1, P2, P3 and P6 of the band proof."""
     if counter < ladder.weight_total:
         return False
     state = ladder.at(counter, k)
@@ -260,11 +223,7 @@ def achievable(ladder: Ladder, a: int, b: int, counter: int, k: int) -> bool:
 
 
 def is_witness(ladder: Ladder, a: int, b: int, counter: int, k: int) -> bool:
-    """The full band proof P1-P7 for ``(counter, k)`` against reserves ``(a, b)``.
-
-    P4/P5 keep the state inside band ``k``; P7 makes the counter tight: the curve
-    residual at ``counter + 1`` is negative.
-    """
+    """The full band proof P1-P7 for ``(counter, k)``."""
     if not achievable(ladder, a, b, counter, k):
         return False
     state = ladder.at(counter, k)
@@ -274,20 +233,24 @@ def is_witness(ladder: Ladder, a: int, b: int, counter: int, k: int) -> bool:
     return curve_g(ladder.bands[k], a - above.ca, b - above.cb, above.liquidity) < 0
 
 
-def _prefix_end(ladder: Ladder, a: int, b: int, k: int, start: int) -> int | None:
-    """The largest counter at which band ``k``'s prefix holds, or ``None`` if none.
+def _prefix_end(
+    ladder: Ladder,
+    a: int,
+    b: int,
+    k: int,
+    start: int,
+    ceiling: int | None = _COUNTER_CEILING,
+) -> int | None:
+    """The largest counter at which band ``k`` is achievable, or ``None``.
 
-    ``{X : achievable}`` is a prefix in ``X``: the prefix sums only grow with
-    ``X``, so the residuals only shrink, and ``G`` does not grow. Its end is
-    bracketed by galloping from ``start`` (up while the prefix holds, down while
-    it does not, in steps that double from one) and then bisected.
+    The search stops at ``ceiling``; ``None`` searches without one.
     """
     w_total = ladder.weight_total
     step = 1
     if achievable(ladder, a, b, start, k):
         lo = start
         hi = lo + step
-        while hi < _COUNTER_CEILING and achievable(ladder, a, b, hi, k):
+        while (ceiling is None or hi < ceiling) and achievable(ladder, a, b, hi, k):
             lo, step = hi, step * 2
             hi = lo + step
     else:
@@ -314,30 +277,16 @@ def _witness_in_band(
     b: int,
     k: int,
     near: int | None = None,
-    floor: int | None = None,
 ) -> Witness | None:
-    """Band ``k``'s witness for reserves ``(a, b)``, if the band admits one.
-
-    P7 makes the counter tight, so the witness is the end of the achievable
-    prefix; the full proof is checked there and one unit either side. The search
-    starts at ``near`` when given (a counter the witness is close to, such as a
-    neighbouring band's across an edge) and at the weight total otherwise.
-    ``floor`` admits only a witness whose counter is at least ``floor``: as the
-    prefix is a prefix, there is none unless the prefix holds at ``floor``.
-    """
+    """Band ``k``'s witness for ``(a, b)``; the search starts at ``near``."""
     w_total = ladder.weight_total
-    least = w_total
-    if floor is not None:
-        if floor < w_total or not achievable(ladder, a, b, floor, k):
-            return None
-        least = floor
-    start = least if near is None else max(near, least)
+    start = w_total if near is None else max(near, w_total)
     end = _prefix_end(ladder, a, b, k, start)
     if end is None:
         return None
     for offset in range(_WITNESS_SCAN):
         for counter in (end,) if offset == 0 else (end + offset, end - offset):
-            if counter >= least and is_witness(ladder, a, b, counter, k):
+            if counter >= w_total and is_witness(ladder, a, b, counter, k):
                 state = ladder.at(counter, k)
                 return Witness(
                     counter=counter,
@@ -349,65 +298,79 @@ def _witness_in_band(
     return None
 
 
-def _candidate_band(ladder: Ladder, a: int, b: int) -> int:
-    """The band whose share of the ladder index brackets the reserves' ratio.
+def _first_true(n: int, holds: Callable[[int], bool]) -> int:
+    lo, hi = 0, n
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if holds(mid):
+            hi = mid
+        else:
+            lo = mid + 1
+    return lo
 
-    At the edge between bands ``j - 1`` and ``j`` every band from ``j`` up holds
-    only A and every band below only B, so there ``A : B`` is
-    ``index[j - 1][0] : index[j][1]``, a ratio that falls as ``j`` rises. A state
-    lies in the band above every edge whose ratio its own ``A : B`` does not
-    exceed. Rounding can put a state just across an edge, so the neighbours are
-    worth checking next.
-    """
-    index = ladder.index
-    k = 0
-    for j in range(1, ladder.n):
-        if a * index[j][1] > b * index[j - 1][0]:
-            break
-        k = j
-    return k
+
+def _candidate_bands(ladder: Ladder, a: int, b: int) -> range | None:
+    """The bands whose counter bounds from P2-P5 overlap, or ``None``."""
+    index, n = ladder.index, ladder.n
+    for k in range(1, n):
+        if index[k][0] > index[k - 1][0] or index[k][1] < index[k - 1][1]:
+            return None
+    sat = [_coefficients(band, ladder.weight_total) for band in ladder.bands]
+    a_slack, b_slack = a - _SLACK, b - _SLACK
+
+    def a_under_b(k: int) -> bool:
+        return a_slack * index[k][1] <= b * (index[k][0] + sat[k][0])
+
+    def b_under_a(k: int) -> bool:
+        return b_slack * index[k][0] <= a * (index[k][1] + sat[k][1])
+
+    lo = _first_true(n, b_under_a)
+    hi = _first_true(n, lambda k: not a_under_b(k))
+    return range(lo, hi) if lo < hi else None
+
+
+def _search_order(ladder: Ladder, a: int, b: int) -> list[int]:
+    candidates = _candidate_bands(ladder, a, b)
+    if candidates is None:
+        return list(range(ladder.n))
+    return [*candidates, *(k for k in range(ladder.n) if k not in candidates)]
 
 
 def find_witness(ladder: Ladder, a: int, b: int) -> Witness | None:
-    """The witness for reserves ``(a, b)``, or ``None`` if no band admits one.
+    """The witness for ``(a, b)``, or ``None`` if no band admits one.
 
-    Bands are searched from the one the index brackets the reserves in, then its
-    neighbours, then every other band. A state exactly on an edge is a witness in
-    both neighbouring bands; the first found is returned.
+    A state on an edge has a witness in both bands; the first found is returned.
     """
-    candidate = _candidate_band(ladder, a, b)
-    seen: set[int] = set()
-    for k in (candidate, candidate - 1, candidate + 1, *range(ladder.n)):
-        if not 0 <= k < ladder.n or k in seen:
-            continue
-        seen.add(k)
+    for k in _search_order(ladder, a, b):
         found = _witness_in_band(ladder, a, b, k)
         if found is not None:
             return found
     return None
 
 
-def _capacity(witness: Witness, a_is_input: bool) -> int:
-    """What the witness's band can still pay out in this direction."""
-    return witness.rb if a_is_input else witness.ra
-
-
-def _beyond(
+def _seeded_witness(
     ladder: Ladder,
     a: int,
     b: int,
-    a_is_input: bool,
-    witness: Witness,
-    floor: int | None,
+    seed: Witness | None,
 ) -> Witness | None:
-    """The witness of the band beyond ``witness``'s in the trade's direction, if any.
+    """:func:`find_witness`, trying ``seed``'s band and its neighbours first."""
+    if seed is not None:
+        for k in (seed.band, seed.band + 1, seed.band - 1):
+            if 0 <= k < ladder.n:
+                found = _witness_in_band(ladder, a, b, k, near=seed.counter)
+                if found is not None:
+                    return found
+    return find_witness(ladder, a, b)
 
-    Only a band that admits the same state, at a counter of at least ``floor``.
-    """
-    k = witness.band - 1 if a_is_input else witness.band + 1
-    if not 0 <= k < ladder.n:
-        return None
-    return _witness_in_band(ladder, a, b, k, near=witness.counter, floor=floor)
+
+def _capacity(witness: Witness, a_is_input: bool) -> int:
+    return witness.rb if a_is_input else witness.ra
+
+
+def _next_band(ladder: Ladder, k: int, a_is_input: bool) -> int | None:
+    k = k - 1 if a_is_input else k + 1
+    return k if 0 <= k < ladder.n else None
 
 
 def directed_witness(
@@ -419,107 +382,29 @@ def directed_witness(
 ) -> Witness | None:
     """The witness a trade in this direction starts from, or ``None``.
 
-    The witness of ``(a, b)`` (``witness`` when already known), except on an edge
-    where its band holds none of the output asset: there the band beyond the
-    edge in the trade's direction, when it admits the same state.
+    On an edge where the band holds none of the output asset, the next band's
+    witness when it admits the same state.
     """
     if witness is None:
         witness = find_witness(ladder, a, b)
     if witness is None or _capacity(witness, a_is_input) > 0:
         return witness
-    beyond = _beyond(ladder, a, b, a_is_input, witness, None)
+    k = _next_band(ladder, witness.band, a_is_input)
+    if k is None:
+        return witness
+    beyond = _witness_in_band(ladder, a, b, k, near=witness.counter)
     return witness if beyond is None else beyond
 
 
-def _next_witness(
-    ladder: Ladder,
-    a: int,
-    b: int,
-    a_is_input: bool,
-    previous: Witness,
-) -> Witness | None:
-    """The witness a transcript can continue from after a step priced at ``previous``.
-
-    Within one scoop the counter may not fall from one boundary to the next (the
-    budget pair needs ``fee_budget >= 0``), so only a witness whose counter is at
-    least ``previous.counter`` is admissible. The band being entered is tried
-    first, then the band just used, then every other band.
-    """
-    floor = previous.counter
-    entering = previous.band - 1 if a_is_input else previous.band + 1
-    order = [entering, previous.band]
-    candidate = _candidate_band(ladder, a, b)
-    order += [candidate, candidate - 1, candidate + 1, *range(ladder.n)]
-    seen: set[int] = set()
-    for k in order:
-        if not 0 <= k < ladder.n or k in seen:
-            continue
-        seen.add(k)
-        found = _witness_in_band(ladder, a, b, k, near=floor, floor=floor)
-        if found is not None:
-            return found
-    return None
-
-
-def _bounded(ladder: Ladder, a: int, b: int, k: int, floor: int) -> bool:
-    """P1-P6 hold for ``(a, b)`` in band ``k`` at some counter of at least ``floor``.
-
-    The bound the walk puts on its final boundary. The prefix (P1-P3, P6) holds
-    up to its end and containment (P4, P5) from some counter on, so both hold
-    somewhere at or above ``floor`` exactly when the prefix holds at ``floor``
-    and containment holds at the prefix's end.
-    """
-    if not achievable(ladder, a, b, floor, k):
-        return False
-    state = ladder.at(floor, k)
-    if a - state.ca > state.a_sat or b - state.cb > state.b_sat:
-        end = _prefix_end(ladder, a, b, k, floor)
-        if end is None:
-            return False
-        state = ladder.at(end, k)
-    return a - state.ca <= state.a_sat and b - state.cb <= state.b_sat
-
-
-def _final_bounded(
-    ladder: Ladder,
-    a: int,
-    b: int,
-    a_is_input: bool,
-    last: Witness,
-) -> bool:
-    """A transcript may end at ``(a, b)`` after a step priced at ``last``.
-
-    The walk accepts any band on the final boundary; the step's own band and
-    the one beyond it are tried first.
-    """
-    entering = last.band - 1 if a_is_input else last.band + 1
-    seen: set[int] = set()
-    for k in (last.band, entering, *range(ladder.n)):
-        if not 0 <= k < ladder.n or k in seen:
-            continue
-        seen.add(k)
-        if _bounded(ladder, a, b, k, last.counter):
-            return True
-    return False
-
-
 def virtual_reserves(witness: Witness, band: Band) -> tuple[int, int]:
-    """A CL band's virtual reserves on its edges: ``(ra*p1 + L*q1, rb*q0 + L*p0)``.
-
-    The band is a constant product on these; its marginal price (B per A) is
-    ``VB * p1 / (VA * q0)``.
-    """
+    """A CL band's virtual reserves ``(ra*p1 + L*q1, rb*q0 + L*p0)``."""
     (p0, q0), (p1, q1) = band.lo, band.hi
     liquidity = witness.state.liquidity
     return (witness.ra * p1 + liquidity * q1, witness.rb * q0 + liquidity * p0)
 
 
 def marginal_price(witness: Witness, band: Band, a_is_input: bool) -> tuple[int, int]:
-    """The active band's fee-exclusive marginal rate as weights ``(p_in, p_out)``.
-
-    Out per in at the margin is ``p_in / p_out``. A CL band prices at its virtual
-    reserves; a constant-sum bin at the fixed ``(p0*p1) / (q0*q1)``.
-    """
+    """The fee-exclusive marginal rate as ``(p_in, p_out)``: out per in."""
     (p0, q0), (p1, q1) = band.lo, band.hi
     if band.curve == CURVE_CL:
         va, vb = virtual_reserves(witness, band)
@@ -530,13 +415,12 @@ def marginal_price(witness: Witness, band: Band, a_is_input: bool) -> tuple[int,
 
 
 def band_output(witness: Witness, band: Band, a_is_input: bool, dx: int) -> int:
-    """What the active band pays for ``dx`` before its capacity is considered.
+    """What the band pays for ``dx``, ignoring its capacity.
 
-    The fee is taken from the input (``dx_eff = dx - floor(dx * fee)``); every
-    division floors, in the pool's favour.
+    ``dx_eff = dx - ceil(dx * fee)``; the output rounds down.
     """
     fee_num, fee_den = band.fee(a_is_input)
-    dx_eff = dx - dx * fee_num // fee_den
+    dx_eff = dx + (-dx * fee_num // fee_den)
     if dx_eff <= 0:
         return 0
     (p0, q0), (p1, q1) = band.lo, band.hi
@@ -555,11 +439,7 @@ def band_output(witness: Witness, band: Band, a_is_input: bool, dx: int) -> int:
 
 @dataclass(frozen=True)
 class BandedStep:
-    """One in-band step of a quote: what the chain sees as one transcript step.
-
-    ``witness`` is the band proof for the reserves the step starts from,
-    ``amount_in`` the input the band absorbed and ``amount_out`` what it paid.
-    """
+    """One in-band step: the witness it starts from, its input and output."""
 
     witness: Witness
     amount_in: int
@@ -567,14 +447,28 @@ class BandedStep:
 
 
 @dataclass(frozen=True)
+class _Mark:
+    after: Witness
+    guard: int
+    seed: Witness | None
+
+
+@dataclass(frozen=True)
+class _Plan:
+    steps: tuple[BandedStep, ...]
+    marks: tuple[_Mark, ...]
+    reserves_after: tuple[int, int]
+    left: int
+    tail: BandedStep | None = None
+
+
+@dataclass(frozen=True)
 class BandedQuote:
     """A quote across the ladder.
 
-    ``amount_out`` is the total output, ``spent`` how much of the offer the ladder
-    absorbs (less than offered when one scoop cannot fill all of it; see
-    :func:`banded_quote`), ``bands`` the bands used in order, ``steps`` the
-    per-band steps (every step pays a positive output), and ``reserves_after``
-    the ``(A, B)`` the pool is left with.
+    ``spent`` is the largest part of the offer that fills and ``amount_out`` what
+    it pays; ``steps`` are its in-band steps and ``reserves_after`` the
+    resulting ``(A, B)``.
     """
 
     amount_out: int
@@ -582,10 +476,11 @@ class BandedQuote:
     bands: tuple[int, ...]
     reserves_after: tuple[int, int]
     steps: tuple[BandedStep, ...] = ()
+    _drain: _Plan | None = field(default=None, repr=False, compare=False)
 
 
 def _fill(witness: Witness, band: Band, a_is_input: bool, dx: int, cap: int) -> int:
-    """The largest input up to ``dx`` whose output in this band is at most ``cap``."""
+    """The largest input up to ``dx`` whose output is at most ``cap``."""
     if band_output(witness, band, a_is_input, dx) <= cap:
         return dx
     lo, hi = 0, dx
@@ -612,212 +507,228 @@ def _moved(
     )
 
 
+def _plan(  # noqa: C901, PLR0912, PLR0915
+    ladder: Ladder,
+    a: int,
+    b: int,
+    dx: int,
+    a_is_input: bool,
+    resume: _Plan | None = None,
+) -> _Plan:
+    """The steps for ``dx``; ``left > 0`` when it does not fill.
+
+    ``resume`` is a drain plan from the same state; its steps are reused while
+    ``dx`` outlasts them. ``tail`` is a step that paid but whose end has no
+    witness.
+    """
+    steps: list[BandedStep] = []
+    marks: list[_Mark] = []
+    left = dx
+    guard = 2 * ladder.n + 2
+    known: Witness | None = None
+    prefer: int | None = None
+    hint: int | None = None
+    seed: Witness | None = None
+    memo: dict[tuple[int, int], Witness | None] = {}
+    if resume is not None:
+        for step, mark in zip(resume.steps, resume.marks):
+            if left <= step.amount_in:
+                break
+            steps.append(step)
+            marks.append(mark)
+            left -= step.amount_in
+            a, b = _moved(a, b, a_is_input, step.amount_in, step.amount_out)
+        if marks:
+            known, guard, seed = marks[-1].after, marks[-1].guard, marks[-1].seed
+            prefer, hint = known.band, known.counter
+
+    def lookup(a: int, b: int) -> Witness | None:
+        nonlocal seed
+        if (a, b) not in memo:
+            found = _seeded_witness(ladder, a, b, seed)
+            memo[a, b] = found
+            if found is not None:
+                seed = found
+        return memo[a, b]
+
+    while left > 0:
+        guard -= 1
+        if guard == 0:
+            break
+        before, known = known, None
+        if before is None:
+            if prefer is not None:
+                before = _witness_in_band(ladder, a, b, prefer, near=hint)
+            if before is None:
+                before = lookup(a, b)
+            if before is None:
+                break
+        band = ladder.bands[before.band]
+        spend = _fill(before, band, a_is_input, left, _capacity(before, a_is_input))
+        got = band_output(before, band, a_is_input, spend) if spend > 0 else 0
+        if got <= 0:
+            k = _next_band(ladder, before.band, a_is_input)
+            if k is None or k == prefer:
+                break
+            prefer = k
+            continue
+        after_ab = _moved(a, b, a_is_input, spend, got)
+        k = _next_band(ladder, before.band, a_is_input) if spend < left else before.band
+        after = None
+        if k is not None:
+            after = _witness_in_band(ladder, *after_ab, k, near=before.counter)
+        if after is None:
+            after = lookup(*after_ab)
+        step = BandedStep(witness=before, amount_in=spend, amount_out=got)
+        if after is None:
+            return _Plan(tuple(steps), tuple(marks), (a, b), left, step)
+        steps.append(step)
+        marks.append(_Mark(after=after, guard=guard, seed=seed))
+        left -= spend
+        a, b = after_ab
+        prefer, hint, known = after.band, after.counter, after
+    return _Plan(tuple(steps), tuple(marks), (a, b), left)
+
+
+def _drain_plan(
+    ladder: Ladder,
+    a: int,
+    b: int,
+    a_is_input: bool,
+    drain: BandedQuote | None,
+) -> _Plan:
+    if drain is not None and drain._drain is not None:
+        return drain._drain
+    return _plan(ladder, a, b, _LEDGER_MAX, a_is_input)
+
+
+def _quote(
+    a: int,
+    b: int,
+    a_is_input: bool,
+    dx: int,
+    plan: _Plan,
+    drain: _Plan | None = None,
+) -> BandedQuote:
+    a1, b1 = plan.reserves_after
+    return BandedQuote(
+        amount_out=(b - b1) if a_is_input else (a - a1),
+        spent=dx - plan.left,
+        bands=tuple(step.witness.band for step in plan.steps),
+        reserves_after=(a1, b1),
+        steps=plan.steps,
+        _drain=drain,
+    )
+
+
 def banded_quote(
     ladder: Ladder,
     a: int,
     b: int,
     dx: int,
     a_is_input: bool,
-    witness: Witness | None = None,
+    *,
     drain: BandedQuote | None = None,
 ) -> BandedQuote:
-    """Total output for ``dx`` of the input asset, crossing bands as needed.
+    """The quote for the largest part of ``dx`` that fills.
 
-    The quote is the transcript one scoop executes. The active band pays at most
-    its own holding of the output asset (``rb`` when A is the input, ``ra`` when B
-    is). When the band's formula would pay more, the largest input whose output
-    fits is found by bisection, applied, and the remainder continues in the next
-    band down (A input) or up (B input). A band that cannot pay one unit for the
-    remaining input hands the trade to the next band in its direction that
-    admits the same state. Every boundary after a step needs a witness whose
-    counter is at least the step's (the budget pair needs ``fee_budget >= 0``),
-    and the last boundary must satisfy P1-P6 at such a counter, which can make
-    the last step absorb less than it could otherwise fill.
-
-    The quote stops early, with ``spent < dx``, when one scoop cannot continue:
-    the state is unpriceable, the ladder's last band is drained, the remaining
-    input is too small to buy one unit, the band being entered admits the edge
-    only at a lower counter, or it admits no witness there at all (integer
-    rounding can exclude one side of an edge). A band may appear twice in a row
-    in ``steps`` when a fill to its edge left residual units the output's jumps
-    skipped over. ``witness`` may supply the already-known witness of ``(a, b)``.
-
-    ``drain`` may supply a quote already made from the same reserves, direction
-    and ``witness``, typically for the ledger-max offer. Every step of it but the
-    last fills its band to the edge, so this quote makes each such step it
-    outlasts exactly as that quote did; those are reused, not searched again.
+    ``drain`` is a ledger-max quote from the same state and direction, derived
+    when ``None``.
     """
-    if witness is None:
-        witness = find_witness(ladder, a, b)
-    if witness is None:
+    if dx <= 0 or find_witness(ladder, a, b) is None:
         return BandedQuote(amount_out=0, spent=0, bands=(), reserves_after=(a, b))
-    return _walk(ladder, a, b, dx, a_is_input, witness, drain)
-
-
-def _bounded_step(
-    ladder: Ladder,
-    a: int,
-    b: int,
-    a_is_input: bool,
-    step: BandedStep,
-) -> BandedStep | None:
-    """``step`` from ``(a, b)``, cut to the largest input after which a walk may end.
-
-    ``(a, b)`` is the state the step starts from, which its witness bounds, so a
-    bisection on the input keeps a bound below and its failure above. ``None``
-    when the input left buys nothing.
-    """
-    found = step.witness
-    band = ladder.bands[found.band]
-    lo, hi = 0, step.amount_in
-    while lo + 1 < hi:
-        mid = (lo + hi) // 2
-        after = _moved(a, b, a_is_input, mid, band_output(found, band, a_is_input, mid))
-        if _final_bounded(ladder, *after, a_is_input, found):
-            lo = mid
-        else:
-            hi = mid
-    got = band_output(found, band, a_is_input, lo)
-    return BandedStep(witness=found, amount_in=lo, amount_out=got) if got > 0 else None
-
-
-def _walk(
-    ladder: Ladder,
-    a: int,
-    b: int,
-    dx: int,
-    a_is_input: bool,
-    start: Witness,
-    drain: BandedQuote | None,
-) -> BandedQuote:
-    """The transcript :func:`banded_quote` describes, opening with ``start``."""
-    a0, b0, left = a, b, dx
-    steps: list[BandedStep] = []
-    resume: Witness | None = start
-    if drain is not None and drain.steps:
-        for step in drain.steps[:-1]:
-            if left <= step.amount_in:
-                break
-            steps.append(step)
-            left -= step.amount_in
-            a, b = _moved(a, b, a_is_input, step.amount_in, step.amount_out)
-        resume = drain.steps[len(steps)].witness
-    while left > 0:
-        found: Witness | None
-        if resume is not None:
-            found, resume = resume, None
-        else:
-            found = _next_witness(ladder, a, b, a_is_input, steps[-1].witness)
-        floor = steps[-1].witness.counter if steps else None
-        got = 0
-        while found is not None:
-            band = ladder.bands[found.band]
-            spend = _fill(found, band, a_is_input, left, _capacity(found, a_is_input))
-            got = band_output(found, band, a_is_input, spend)
-            if got > 0:
-                break
-            found = _beyond(ladder, a, b, a_is_input, found, floor)
-        if found is None or got == 0:
-            # Nothing more is paid: the band is exhausted and no admissible band
-            # beyond it can continue, or the input is too small to buy one unit.
-            # On chain an input that buys nothing is a donation, not a swap.
-            break
-        steps.append(BandedStep(witness=found, amount_in=spend, amount_out=got))
-        left -= spend
-        a, b = _moved(a, b, a_is_input, spend, got)
-    if steps and not _final_bounded(ladder, a, b, a_is_input, steps[-1].witness):
-        # The walk may not end after the last step: cut it until it may.
-        last = steps.pop()
-        a, b = _moved(a, b, a_is_input, -last.amount_in, -last.amount_out)
-        left += last.amount_in
-        cut = _bounded_step(ladder, a, b, a_is_input, last)
-        if cut is not None:
-            steps.append(cut)
-            left -= cut.amount_in
-            a, b = _moved(a, b, a_is_input, cut.amount_in, cut.amount_out)
-    return BandedQuote(
-        amount_out=(b0 - b) if a_is_input else (a0 - a),
-        spent=dx - left,
-        bands=tuple(step.witness.band for step in steps),
-        reserves_after=(a, b),
-        steps=tuple(steps),
+    if dx >= _LEDGER_MAX:
+        raw = _plan(ladder, a, b, dx, a_is_input)
+    else:
+        raw = _drain_plan(ladder, a, b, a_is_input, drain)
+        plan = _plan(ladder, a, b, dx, a_is_input, raw)
+        if plan.left == 0:
+            return _quote(a, b, a_is_input, dx, plan)
+    fill = _fillable(ladder, a, b, a_is_input, dx, raw)
+    keep = raw if dx >= _LEDGER_MAX else None
+    return _quote(
+        a,
+        b,
+        a_is_input,
+        fill,
+        _plan(ladder, a, b, fill, a_is_input, raw),
+        keep,
     )
 
 
-def _bounded_top(
+def _tight_top(
     ladder: Ladder,
     a: int,
     b: int,
     a_is_input: bool,
     k: int,
-    floor: int,
 ) -> int | None:
-    """The input reserve that caps every state band ``k`` bounds below ``(a, b)``.
+    """An upper bound on the input reserve of any state band ``k`` can prove.
 
-    ``(a, b)`` is a state band ``k`` does not bound at any counter of at least
-    ``floor`` (:func:`_bounded`). Among the states with the same output reserve
-    and a smaller input reserve, band ``k`` bounds none whose input reserve
-    exceeds the returned one: the prefix only shrinks as the input reserve
-    falls, and the band's input-side ceiling (prefix sum plus saturation) only
-    falls with the counter. ``None`` when band ``k`` bounds none of them: the
-    prefix fails at ``floor``, or the output side overflows the band at the
-    prefix's end.
+    Over the states with ``(a, b)``'s output reserve and at most its input
+    reserve. ``None`` when band ``k`` proves none of them.
     """
-    if not achievable(ladder, a, b, floor, k):
+    w_total = ladder.weight_total
+    if not achievable(ladder, a, b, w_total, k):
         return None
-    end = _prefix_end(ladder, a, b, k, floor)
+    end = _prefix_end(ladder, a, b, k, w_total, None)
     if end is None:
         return None
     state = ladder.at(end, k)
     if a_is_input:
-        return None if b - state.cb > state.b_sat else state.ca + state.a_sat
-    return None if a - state.ca > state.a_sat else state.cb + state.b_sat
+        if b - state.cb > state.b_sat:
+            return None
+        top = state.ca + state.a_sat
+    else:
+        if a - state.ca > state.a_sat:
+            return None
+        top = state.cb + state.b_sat
+    if ladder.bands[k].curve == CURVE_CONSTANT_SUM:
+        top = min(top, _bin_top(ladder, a, b, a_is_input, end, k))
+    return top
 
 
-def _below_unfilled(
+def _bin_top(
     ladder: Ladder,
     a: int,
     b: int,
     a_is_input: bool,
-    drain: BandedQuote,
+    counter: int,
+    k: int,
+) -> int:
+    """The largest input reserve below bin ``k``'s curve at ``counter + 1``."""
+    band = ladder.bands[k]
+    (p0, q0), (p1, q1) = band.lo, band.hi
+    above = ladder.at(counter + 1, k)
+    price_a, price_b = p0 * p1, q0 * q1
+    if a_is_input:
+        m = above.ca * price_a + above.liquidity * band.d - (b - above.cb) * price_b
+        return (m - 1) // price_a
+    m = above.cb * price_b + above.liquidity * band.d - (a - above.ca) * price_a
+    return (m - 1) // price_b
+
+
+def _below_unfilled(
+    ladder: Ladder,
+    a_is_input: bool,
+    plan: _Plan,
     dx: int,
 ) -> int:
-    """An offer below ``dx``, which one scoop does not fill, with none filled between.
+    """An offer below ``dx`` such that none between them fills.
 
-    ``dx``'s walk reuses ``drain``'s steps up to the one it resumes at (see
-    :func:`banded_quote`), and its input left there decides the case:
-
-    * No band the walk tries there pays for it, so none pays for less: a
-      crossing gap, and the step's start is next.
-    * The step's own band pays, so the walk's final boundary failed. Next is the
-      larger of the most input that buys less and, at the same output, the
-      highest input reserve any band may still bound (:func:`_bounded_top`).
-    * Otherwise the walk leaves ``drain``'s bands, and the offer one less is next.
+    ``plan`` is the plan for ``dx``, which does not fill.
     """
-    steps = drain.steps
-    j, done = 0, 0
-    while j < len(steps) - 1 and dx > done + steps[j].amount_in:
-        a, b = _moved(a, b, a_is_input, steps[j].amount_in, steps[j].amount_out)
-        done += steps[j].amount_in
-        j += 1
-    witness = steps[j].witness
-    floor = steps[j - 1].witness.counter if j else None
-    left = dx - done
-    found: Witness | None = witness
-    while found is not None:
-        band = ladder.bands[found.band]
-        spend = _fill(found, band, a_is_input, left, _capacity(found, a_is_input))
-        if band_output(found, band, a_is_input, spend) > 0:
-            break
-        found = _beyond(ladder, a, b, a_is_input, found, floor)
-    if found is None:
+    done = dx - plan.left
+    tail = plan.tail
+    if tail is None:
         return done
-    if found is not witness:
-        return dx - 1
-    # The step fits the band (``left`` is at most the drain step's input), so
-    # the walk is this one step and the output is the band's for all of ``left``.
+    if tail.amount_in < plan.left:
+        return done + tail.amount_in
+    a, b = plan.reserves_after
+    witness = tail.witness
     band = ladder.bands[witness.band]
-    got = band_output(witness, band, a_is_input, left)
+    left, got = plan.left, tail.amount_out
+    after = _moved(a, b, a_is_input, left, got)
     less, same = 0, left
     while less + 1 < same:
         mid = (less + same) // 2
@@ -825,14 +736,53 @@ def _below_unfilled(
             less = mid
         else:
             same = mid
-    after = _moved(a, b, a_is_input, left, got)
     base = a if a_is_input else b
     below = less
     for k in range(ladder.n):
-        top = _bounded_top(ladder, *after, a_is_input, k, witness.counter)
+        top = _tight_top(ladder, *after, a_is_input, k)
         if top is not None:
             below = max(below, top - base)
-    return done + below
+    return done + min(below, left - 1)
+
+
+def _fillable(
+    ladder: Ladder,
+    a: int,
+    b: int,
+    a_is_input: bool,
+    amount: int,
+    drain: _Plan,
+) -> int:
+    steps = drain.steps if drain.tail is None else (*drain.steps, drain.tail)
+    if not steps:
+        return 0
+
+    def fills(dx: int) -> bool:
+        return _plan(ladder, a, b, dx, a_is_input, drain).left == 0
+
+    dx = min(amount, sum(step.amount_in for step in steps))
+    for _ in range(_DESCENT):
+        if dx <= 0:
+            return 0
+        plan = _plan(ladder, a, b, dx, a_is_input, drain)
+        if plan.left == 0:
+            return dx
+        dx = _below_unfilled(ladder, a_is_input, plan, dx)
+    if dx <= 0:
+        return 0
+    if fills(dx):
+        return dx
+    hi, gap = dx, 1
+    while dx - gap > 0 and not fills(dx - gap):
+        hi, gap = dx - gap, gap * 2
+    lo = max(dx - gap, 0)
+    while lo + 1 < hi:
+        mid = (lo + hi) // 2
+        if fills(mid):
+            lo = mid
+        else:
+            hi = mid
+    return lo
 
 
 def fillable_input(
@@ -841,34 +791,22 @@ def fillable_input(
     b: int,
     a_is_input: bool,
     amount: int,
-    start: Witness | None = None,
+    *,
     drain: BandedQuote | None = None,
 ) -> int:
-    """The largest offer of at most ``amount`` that one scoop fills: ``0`` if none.
+    """The largest offer of at most ``amount`` that fills, ``0`` if none.
 
-    An offer fills when :func:`banded_quote` absorbs all of it, and no offer
-    above the ledger-max ("drain") quote's ``spent`` is considered. The offers
-    that fill are not an interval: past a band's edge a remainder too small to
-    buy a unit in the next band fills nothing, and in a band's last output units
-    the walk's final boundary holds only at some inputs. The clamped offer is
-    probed; while it does not fill, the search steps below the run of offers
-    that provably cannot (:func:`_below_unfilled`) and probes again.
-
-    ``start`` is the witness a trade in this direction opens with
-    (:func:`directed_witness`) and ``drain`` the ledger-max quote from it; each
-    is derived when ``None``.
+    The offers that fill are not an interval; past a long run of offers that do
+    not, the search bisects and can miss an isolated larger fill. ``drain`` is
+    as in :func:`banded_quote`.
     """
-    if amount <= 0:
+    if amount <= 0 or find_witness(ladder, a, b) is None:
         return 0
-    if start is None:
-        start = directed_witness(ladder, a, b, a_is_input)
-    if start is None:
-        return 0
-    if drain is None:
-        drain = banded_quote(ladder, a, b, _LEDGER_MAX, a_is_input, start)
-    dx = min(amount, drain.spent)
-    while dx > 0:
-        if banded_quote(ladder, a, b, dx, a_is_input, start, drain).spent == dx:
-            return dx
-        dx = _below_unfilled(ladder, a, b, a_is_input, drain, dx)
-    return 0
+    return _fillable(
+        ladder,
+        a,
+        b,
+        a_is_input,
+        amount,
+        _drain_plan(ladder, a, b, a_is_input, drain),
+    )
