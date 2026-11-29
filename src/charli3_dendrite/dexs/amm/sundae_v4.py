@@ -116,6 +116,7 @@ from charli3_dendrite.dexs.amm.sundae_v4_banded_cl_math import directed_witness
 from charli3_dendrite.dexs.amm.sundae_v4_banded_cl_math import fillable_input
 from charli3_dendrite.dexs.amm.sundae_v4_banded_cl_math import find_witness
 from charli3_dendrite.dexs.amm.sundae_v4_banded_cl_math import marginal_price
+from charli3_dendrite.dexs.amm.sundae_v4_banded_cl_math import tight_witnesses
 from charli3_dendrite.dexs.amm.sundae_v4_stableswap_math import STABLESWAP_PRECISION
 from charli3_dendrite.dexs.amm.sundae_v4_stableswap_math import stableswap_d
 from charli3_dendrite.dexs.amm.sundae_v4_stableswap_math import stableswap_swap
@@ -3477,7 +3478,8 @@ class _SundaeV4TwoAssetPool(_SundaeV4BoundPool):
     """The quote and liquidity surface of a pool type that prices two reserves.
 
     A pool type supplies its curve through four hooks: :meth:`_takes`, the exact
-    output for an offer (non-decreasing in it); :meth:`_fills`, the output
+    output for an offer (non-decreasing in it, unless the pool type notes
+    otherwise); :meth:`_fills`, the output
     :meth:`get_amount_out` reports (:meth:`_takes` unless the pool may absorb less
     than the whole offer); :meth:`_swap_fee`, the fee the marginal-rate estimate
     in :meth:`get_amount_in` grosses up by; and :meth:`_measure`, the measure a
@@ -3843,6 +3845,15 @@ class SundaeV4BandedCLPool(_SundaeV4TwoAssetPool, AbstractMultiAssetPoolState):
     :mod:`~charli3_dendrite.dexs.amm.sundae_v4_banded_cl_math`). An offer that
     does not fill in full quotes zero. ``reserves`` and ``total_lp`` are a
     snapshot of the vault's.
+
+    On a band edge (:attr:`edge_state`) the reserves have a witness in more than
+    one band, and the chain state does not fix which one a scooper starts from.
+    An offer fills when the start :meth:`witness` returns builds it, and the
+    quote is the least that any start which builds it pays; a scooper starting
+    elsewhere may pay a few units more, or may be unable to build the fill, so
+    the order can wait until the reserves or the scooper's state change. An offer
+    quoted as not filling there may still be filled by a scooper that starts from
+    another witness.
     """
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
@@ -3991,6 +4002,30 @@ class SundaeV4BandedCLPool(_SundaeV4TwoAssetPool, AbstractMultiAssetPoolState):
         found = self.witness()
         return None if found is None else found.band
 
+    def tight_witnesses(self) -> tuple[Witness, ...]:
+        """Every band's witness of the current reserves, in band order.
+
+        One off a band edge, none when unpriceable
+        (:func:`~.sundae_v4_banded_cl_math.tight_witnesses`). Memoised per state.
+        """
+        cached = self._cached()
+        if "tight" not in cached:
+            cached["tight"] = tight_witnesses(self.ladder, *self._ab())
+        return cached["tight"]
+
+    @property
+    def edge_state(self) -> bool:
+        """Whether the reserves sit on a band edge: a witness in more than one band.
+
+        The chain state then does not fix which witness a scooper starts from.
+        Quotes are the least that a start which fills pays; a scooper starting
+        elsewhere may pay a few units more, or may be unable to build the fill,
+        so the order can wait until the reserves or the scooper's state change.
+        An offer quoted as not filling may still be filled by a scooper that
+        starts from another witness. ``False`` when unpriceable.
+        """
+        return len(self.tight_witnesses()) > 1
+
     # -- curve ----------------------------------------------------------------
 
     def _a_is_input(self, unit_in: str) -> bool:
@@ -4051,7 +4086,12 @@ class SundaeV4BandedCLPool(_SundaeV4TwoAssetPool, AbstractMultiAssetPoolState):
         return marginal_price(found, self.ladder.bands[found.band], a_is_input)
 
     def _takes(self, unit_in: str, out_unit: str, amount: int) -> int:
-        """The output of the largest part of ``amount`` that fills."""
+        """The output of the largest part of ``amount`` that fills.
+
+        Non-decreasing off a band edge. On an edge (:attr:`edge_state`) it is only
+        near-monotone: it can fall by up to the spread between starts as
+        ``amount`` grows, at dust and just past each band crossing.
+        """
         return self.quote(unit_in, amount).amount_out
 
     def _fills(self, unit_in: str, out_unit: str, amount: int) -> int:
@@ -4103,6 +4143,11 @@ class SundaeV4BandedCLPool(_SundaeV4TwoAssetPool, AbstractMultiAssetPoolState):
         precise: bool = True,
     ) -> tuple[Assets, float]:
         """The least ``in_unit`` offer that fills and reaches ``asset``.
+
+        On a band edge (:attr:`edge_state`) the quote can fall by up to the
+        spread between starts as the offer grows, both at dust offers and just
+        past each band crossing, so the result reaches the output but may exceed
+        the least such offer by a few units.
 
         Raises:
             ValueError: ``asset`` is not exactly one reserve, ``in_unit`` is not the

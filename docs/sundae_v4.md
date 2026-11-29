@@ -68,8 +68,8 @@ and price means B per A.
 The pool stores no price and no active band; `pool.witness()` derives the ladder
 counter and active band from the reserves. A swap is quoted as in-band steps:
 each step fills its band up to the band's holding of the output asset, the fee is
-charged per step and rounds up, outputs round down, and the remainder moves to
-the next band. `quote` gives the output, the input that fills (`spent`), the
+charged per step and rounds up, outputs round down, and a step that crosses moves
+the remainder to the next band. `quote` gives the output, the input that fills (`spent`), the
 steps and the reserves after; `get_amount_out` the output for the whole offer;
 `get_amount_in` the least offer that fills and reaches an output; `max_output`
 the smallest unreachable output; `price` the marginal rate of the band a trade
@@ -77,12 +77,25 @@ starts in. `pinned_deposit` / `pinned_withdraw` are the proportional liquidity
 moves. The math is in `charli3_dendrite.dexs.amm.sundae_v4_banded_cl_math`.
 
 An offer fills only if every step pays something and every state after a step
-has a witness. One that does not fill quotes zero from `get_amount_out`, and
+has a witness; a step that pays nothing ends the plan rather than moving to
+another band. One that does not fill quotes zero from `get_amount_out`, and
 `quote` reports the largest part of it that fills. The offers that fill are not
 an interval: past a band's edge, a remainder too small to buy a unit in the next
 band fills nothing. `fillable_input(unit_in, amount)` is the largest offer of at
 most `amount` that fills, or zero. A quote assumes its order is alone on the
 vault in its scoop.
+
+Reserves on a band edge have a witness in more than one band
+(`pool.tight_witnesses()`), and the chain state does not fix which one a scooper
+starts from. `pool.edge_state` (and `quote(...).edge_state`) is `True` there. An
+offer fills when the plan from `pool.witness()` builds it, and the quote is the
+least that any start which builds it pays: a scooper starting elsewhere may pay a
+few units more, or may be unable to build the fill, so the order can wait until
+the reserves or the scooper's state change; an offer quoted as not filling may
+still be filled by a scooper that starts from another witness. On an edge the
+quote can fall by up to the spread between starts as the offer grows, both at
+dust offers and just past each band crossing, so `get_amount_in` reaches the
+output but may exceed the least such offer by a few units.
 
 The ladder is not in the datum; `module_state` holds only its hash, and it is
 recovered from the module's `Create` / `Operate` redeemers. Only the current

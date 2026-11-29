@@ -25,6 +25,7 @@ from charli3_dendrite.dexs.amm.sundae_v4_banded_cl_math import marginal_price
 from charli3_dendrite.dexs.core.errors import InvalidPoolError
 
 from tests.sundae_v4_vault_factory import build_banded_cl_vault_utxo
+from tests.test_sundae_v4_banded_cl_math import A_BOTH
 from tests.test_sundae_v4_banded_cl_math import EDGE_STATE
 from tests.test_sundae_v4_banded_cl_math import LIVE
 from tests.test_sundae_v4_banded_cl_math import (
@@ -204,10 +205,12 @@ def _even_shape(n: int, curves: list[int] | None = None) -> dict:
     }
 
 
-def test_a_pool_on_a_band_edge_trades_both_ways() -> None:
+def test_a_pool_on_a_band_edge_fills_only_from_its_start_band() -> None:
     pool = _synthetic(EDGE_STATE, _even_shape(8))
-    assert pool.quote(SPRINKLES, 3_750).bands == (3,)
-    assert _out(pool, SPRINKLES, 3_750) == 3_523
+    assert pool.edge_state
+    assert pool.quote(SPRINKLES, 3_750).bands == ()
+    assert _out(pool, SPRINKLES, 3_750) == 0
+    assert pool.max_output(JIMMIES) == 1
     assert pool.quote(JIMMIES, 5_618).bands == (2,)
     assert _out(pool, JIMMIES, 5_618) == 5_941
     ladder = pool.ladder
@@ -222,8 +225,12 @@ def test_price_on_an_arc_and_bin_edge() -> None:
     pool = _synthetic((37_878_788, 50_000_000), shape, total_lp=10**9)
     assert pool.price(JIMMIES, SPRINKLES) == (60_500_000_000, 50_000_000_000)
     assert pool.price(SPRINKLES, JIMMIES) == (100, 132)
-    assert pool.quote(SPRINKLES, 1_320).bands == (1,)
-    assert _out(pool, SPRINKLES, 1_320) == 996
+    assert [(w.counter, w.band) for w in pool.tight_witnesses()] == [
+        (1_000_000_001, 0),
+        (999_999_999, 1),
+    ]
+    assert pool.quote(SPRINKLES, 1_320).bands == ()
+    assert _out(pool, SPRINKLES, 1_320) == 0
     assert pool.quote(JIMMIES, 1_320).bands == (0,)
     assert _out(pool, JIMMIES, 1_320) == 1_592
 
@@ -424,3 +431,53 @@ def test_get_amount_in_names_an_offer_that_fills(scoop: dict) -> None:
         for want in wanted:
             needed = pool.get_amount_in(Assets(**{unit_out: want}), unit_in)[0]
             assert _out(pool, unit_in, needed.quantity()) >= want
+
+
+@pytest.mark.parametrize("scoop", SCOOPS, ids=lambda s: s["label"])
+def test_only_the_launch_state_sits_on_a_band_edge(scoop: dict) -> None:
+    pool = _scoop_pool(scoop)
+    witnesses = pool.tight_witnesses()
+    assert witnesses[0] == pool.witness()
+    edge = scoop["label"] == "R0"
+    assert pool.edge_state is edge
+    assert len(witnesses) == (2 if edge else 1)
+    for unit_in in pool.units():
+        assert pool.quote(unit_in, 1_000).edge_state is edge
+        assert pool.quote(unit_in, LEDGER_MAX).edge_state is edge
+
+
+def test_a_pool_on_a_band_edge_quotes_the_least_start() -> None:
+    pool = _pool(A_BOTH)
+    assert pool.edge_state
+    witnesses = pool.tight_witnesses()
+    assert len(witnesses) == 2
+    assert pool.tight_witnesses() is witnesses
+    assert pool.quote(JIMMIES, 10_000_000).edge_state
+    assert _out(pool, JIMMIES, 10_000_000) == 9_960_067
+    assert pool.max_output(SPRINKLES) == 500_000_000
+    needed = pool.get_amount_in(Assets(**{SPRINKLES: 9_960_067}), JIMMIES)[0]
+    assert pool.quote(JIMMIES, needed.quantity()).spent == needed.quantity()
+    assert _out(pool, JIMMIES, needed.quantity()) >= 9_960_067
+    assert pool.fillable_input(SPRINKLES, 10**6) == 0
+    assert pool.max_output(JIMMIES) == 1
+    with pytest.raises(InvalidPoolError, match="no amount"):
+        pool.get_amount_in(Assets(**{JIMMIES: 1}), SPRINKLES)
+
+
+def test_an_edge_get_amount_in_reaches_but_may_exceed_the_least_offer() -> None:
+    pool = _pool(A_BOTH)
+    for want, needed, least in (
+        (249_903_557, 257_083_244, 257_083_242),
+        (374_902_768, 390_684_680, 390_684_678),
+    ):
+        got = pool.get_amount_in(Assets(**{SPRINKLES: want}), JIMMIES)[0]
+        assert got.quantity() == needed
+        assert _out(pool, JIMMIES, needed) >= want
+        assert _out(pool, JIMMIES, least) >= want
+        assert _out(pool, JIMMIES, needed - 1) < want
+
+
+def test_an_unpriceable_pool_is_not_on_an_edge() -> None:
+    pool = _pool((0, 0))
+    assert pool.tight_witnesses() == ()
+    assert not pool.edge_state

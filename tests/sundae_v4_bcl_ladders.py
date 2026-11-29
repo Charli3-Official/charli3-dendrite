@@ -3,7 +3,8 @@
 Ladders have 1 to 9 bands mixing CL arcs and constant-sum bins, uneven weights (1
 to 199), asymmetric and zero fees, and edges from wide to very narrow; states sit
 inside a random band at a random counter from the weight total up to 10^15. The
-same seed always yields the same ladders and states.
+same seed always yields the same ladders and states. Edge cases sit within a few
+units of a band's lower edge, where more than one band proves the reserves.
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ import random
 
 from charli3_dendrite.dexs.amm.sundae_v4_banded_cl_math import Ladder
 from charli3_dendrite.dexs.amm.sundae_v4_banded_cl_math import curve_g
+from charli3_dendrite.dexs.amm.sundae_v4_banded_cl_math import tight_witnesses
 
 
 def rand_ladder(rng: random.Random) -> dict:
@@ -77,3 +79,39 @@ def random_cases(seed: int, count: int) -> list[tuple[dict, Ladder, tuple[int, i
         if state is not None:
             cases.append((shape, ladder, state))
     return cases
+
+
+def edge_cases(
+    seed: int,
+    count: int,
+    per_edge: int = 4,
+) -> list[tuple[Ladder, tuple[int, int]]]:
+    """``count`` ``(ladder, reserves)`` cases with a witness in more than one band.
+
+    Each is within 3 units of band ``k``'s lower edge (``k >= 1``) at a random
+    counter; at most ``per_edge`` are taken from one edge.
+    """
+    rng = random.Random(seed)
+    cases: list[tuple[Ladder, tuple[int, int]]] = []
+    while len(cases) < count:
+        ladder = Ladder.from_shape(**rand_ladder(rng))
+        if ladder.n < 2:
+            continue
+        k = rng.randrange(1, ladder.n)
+        counter = rng.randint(
+            ladder.weight_total,
+            rng.choice([10**6, 10**9, 10**12, 10**15]),
+        )
+        state = ladder.at(counter, k)
+        a0, b0 = state.ca + state.a_sat, state.cb
+        found = [
+            (a0 + da, b0 + db)
+            for da in range(-3, 4)
+            for db in range(-3, 4)
+            if a0 + da >= 0
+            and b0 + db >= 0
+            and len(tight_witnesses(ladder, a0 + da, b0 + db)) > 1
+        ]
+        picked = rng.sample(found, min(per_edge, len(found)))
+        cases.extend((ladder, reserves) for reserves in picked)
+    return cases[:count]
