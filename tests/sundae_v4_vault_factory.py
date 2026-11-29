@@ -229,8 +229,8 @@ def build_banded_cl_vault_utxo(
     total_lp: int,
     identifier: bytes = b"\x33" * 28,
     surplus: int = 3_000_000,
-    network: str = "preview",
-    module_title: str = "banded_concentrated_liquidity.withdraw",
+    network: str = "mainnet",
+    module_title: str = "concentrated_liquidity.withdraw",
     extra_trade_modules: tuple[bytes, ...] = (),
 ) -> tuple[dict, BandedCLConfig]:
     """A banded CL vault UTxO ``values`` dict plus the indexed config it commits to.
@@ -267,11 +267,15 @@ def build_banded_cl_vault_utxo(
         index=IndefiniteList([IndefiniteList(list(entry)) for entry in index]),
         closing=closing_edge,
         weight_total=sum(weights),
+        ext=RawPlutusData(CBORTag(121, [])),
     )
     banded_hash = deployment.validator(module_title)
     tags = {
         100: [banded_hash]
-        + [deployment.validator(f"{k}.withdraw") for k in ("fee_split", "fairness")]
+        + [
+            deployment.validator(title)
+            for title in ("fee_split.withdraw.audited", "fairness.withdraw")
+        ]
         + list(extra_trade_modules),
         200: [deployment.validator("treasury_policy.withdraw")],
         1: [deployment.validator("governance.withdraw")],

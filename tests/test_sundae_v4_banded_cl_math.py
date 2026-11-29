@@ -1,155 +1,291 @@
-"""The banded CL ladder math on preview pool P1 and on edge cases of the walk.
-
-P1 (``622cee5f…``) is a preview pool at block 4732337: its ladder, the index its
-config carries on chain, and the witness the scooper declared for its reserves.
-Of its eight quotes, 1,000 tOKENA for 996 tOKENC is preview transaction
-``1fa1fda1…``; ``test_sundae_v4_banded_cl_oracle.py`` runs all eight through the
-validator's transcript check, and the recorded preview scoops in the pool tests
-carry P1's on-chain index. The other cases pin how a quote crosses band edges: at
-a crossing that would lower the counter, where the last band cannot be drained
-to zero, and where a band can pay nothing.
-"""
+"""Banded CL ladder math: fixed vectors, the mainnet ladder and random ladders."""
 
 from __future__ import annotations
 
+import random
 from collections.abc import Callable
 from itertools import accumulate
 
 import pytest
 
+from charli3_dendrite.dexs.amm.sundae_v4 import BandedCLCreate
+from charli3_dendrite.dexs.amm.sundae_v4 import banded_cl_ladder
 from charli3_dendrite.dexs.amm.sundae_v4_banded_cl_math import CURVE_CONSTANT_SUM
 from charli3_dendrite.dexs.amm.sundae_v4_banded_cl_math import Ladder
 from charli3_dendrite.dexs.amm.sundae_v4_banded_cl_math import achievable
 from charli3_dendrite.dexs.amm.sundae_v4_banded_cl_math import band_output
 from charli3_dendrite.dexs.amm.sundae_v4_banded_cl_math import banded_quote
-from charli3_dendrite.dexs.amm.sundae_v4_banded_cl_math import directed_witness
 from charli3_dendrite.dexs.amm.sundae_v4_banded_cl_math import fillable_input
 from charli3_dendrite.dexs.amm.sundae_v4_banded_cl_math import find_witness
 from charli3_dendrite.dexs.amm.sundae_v4_banded_cl_math import is_witness
 from charli3_dendrite.dexs.amm.sundae_v4_banded_cl_math import marginal_price
-from charli3_dendrite.lending.math import ceil_div
 
 from tests.sundae_v4_bcl_ladders import random_cases
+from tests.test_sundae_v4_cl_mainnet import SCOOPS
 
-# Pool P1's ladder: eight CL bands of weight 1, sqrt-price edges 76000/80000 to
-# 84000/80000 in steps of 1000/80000, fees 3/1000 both ways.
-P1_STARTS = [(76000 + 1000 * i, 80000) for i in range(8)]
-P1_CLOSING = (84000, 80000)
-P1_RESERVES = (5_953_003, 6_249_988)  # A = tOKENA, B = tOKENC, block 4732337
-P1_WITNESS = (1_000_049_919, 3)
-# (input, A is the input, output, bands used)
-P1_QUOTES = [
-    (100, True, 99, (3,)),
-    (1_000, True, 996, (3,)),
-    (10_000, True, 9_969, (3,)),
-    (1_000_000, True, 989_106, (3,)),
-    (5_000_000, True, 4_793_722, (3, 2, 1, 0)),
-    (1_000, False, 997, (3, 4)),
-    (1_000_000, False, 989_117, (3, 4)),
-    (5_000_000, False, 4_793_778, (3, 4, 5, 6, 7)),
-]
+LEDGER_MAX = 2**64 - 1
+LIVE = (322_106_565, 411_908_790)
 
 
-def p1_ladder() -> Ladder:
-    n = len(P1_STARTS)
+def mainnet_ladder() -> Ladder:
+    config = BandedCLCreate.from_cbor(SCOOPS[0]["cl_redeemer"]).initial_state
+    return banded_cl_ladder(list(config.bands), config.closing, config.weight_total)
+
+
+def even_ladder(n: int, curves: list[int] | None = None) -> Ladder:
+    """``n`` weight-1 bands with sqrt edges 1.00, 1.01, ... at denominator 1e6."""
+    den = 1_000_000
     return Ladder.from_shape(
-        starts=P1_STARTS,
-        closing=P1_CLOSING,
+        starts=[(den + 10_000 * i, den) for i in range(n)],
+        closing=(den + 10_000 * n, den),
         weights=[1] * n,
-        curves=[0] * n,
+        curves=curves or [0] * n,
         fees_buy=[(3, 1000)] * n,
         fees_sell=[(3, 1000)] * n,
         weight_total=n,
     )
 
 
-def test_the_witness_for_the_recorded_reserves() -> None:
-    ladder = p1_ladder()
-    witness = find_witness(ladder, *P1_RESERVES)
+def one_bin() -> Ladder:
+    """A single constant-sum bin at sqrt edges 2..3, fee 3/1000."""
+    return Ladder.from_shape(
+        starts=[(2, 1)],
+        closing=(3, 1),
+        weights=[1],
+        curves=[CURVE_CONSTANT_SUM],
+        fees_buy=[(3, 1000)],
+        fees_sell=[(3, 1000)],
+        weight_total=1,
+    )
+
+
+def _fills(ladder: Ladder, state: tuple[int, int], a_is_input: bool, dx: int) -> int:
+    quote = banded_quote(ladder, *state, dx, a_is_input)
+    return quote.amount_out if quote.spent == dx else 0
+
+
+def _after(ladder: Ladder, state: tuple[int, int], a_is_input: bool, dx: int) -> tuple:
+    quote = banded_quote(ladder, *state, dx, a_is_input)
+    witness = find_witness(ladder, *quote.reserves_after)
     assert witness is not None
-    assert (witness.counter, witness.band) == P1_WITNESS
-    assert (witness.ra, witness.rb) == (324, 1_562_254)
-    assert witness.state.liquidity == 125_006_239
-    assert is_witness(ladder, *P1_RESERVES, witness.counter, witness.band)
-    # The counter is tight: one more is not achievable, one less is not a witness.
-    assert not achievable(ladder, *P1_RESERVES, witness.counter + 1, witness.band)
-    assert not is_witness(ladder, *P1_RESERVES, witness.counter - 1, witness.band)
+    return (witness.counter, witness.band)
 
 
-def test_a_quote_never_exceeds_the_band_capacity_and_crossing_is_exact() -> None:
-    ladder = p1_ladder()
-    a, b = P1_RESERVES
-    witness = find_witness(ladder, a, b)
+def test_a_quote_inside_one_band() -> None:
+    ladder = even_ladder(4)
+    state = (4_689_396, 5_025_000)
+    witness = find_witness(ladder, *state)
     assert witness is not None
-    # Band 3 holds only 324 A, so buying 1,000 A must cross into band 4.
-    one_band = band_output(witness, ladder.bands[3], False, 1_000)
-    assert one_band > witness.ra
-    quote = banded_quote(ladder, a, b, 1_000, False)
-    assert quote.bands == (3, 4)
-    # The crossing fills band 3 to its edge: after the first step its A is 0.
-    first = banded_quote(ladder, a, b, 1, False)
-    assert first.bands == (3,)
-    # Monotone: a larger offer never pays less.
-    outs = [
-        banded_quote(ladder, a, b, dx, True).amount_out for dx in range(1, 2_000, 37)
-    ]
-    assert outs == sorted(outs)
+    assert (witness.counter, witness.band) == (999_999_799, 2)
+    quote = banded_quote(ladder, *state, 5_000, False)
+    assert (quote.amount_out, quote.spent, quote.bands) == (4_790, 5_000, (2,))
+    assert _after(ladder, state, False, 5_000) == (1_000_001_399, 2)
 
 
-def test_a_ledger_sized_offer_drains_the_pool_exactly() -> None:
-    ladder = p1_ladder()
-    a, b = P1_RESERVES
-    sell_a = banded_quote(ladder, a, b, 2**64 - 1, True)
-    assert sell_a.amount_out == b
-    assert sell_a.bands == (3, 2, 1, 0)
-    assert sell_a.spent < 2**64 - 1
-    assert sell_a.reserves_after[1] == 0
-    buy_a = banded_quote(ladder, a, b, 2**64 - 1, False)
-    assert buy_a.amount_out == a
-    assert buy_a.bands == (3, 4, 5, 6, 7)
-    assert buy_a.reserves_after[0] == 0
+BIN_STATE = (41_666_666, 750_000_004)
+
+
+def test_find_witness_in_one_bin() -> None:
+    witness = find_witness(one_bin(), *BIN_STATE)
+    assert witness is not None
+    assert (witness.counter, witness.band) == (1_000_000_000, 0)
+    assert (witness.state.a_sat, witness.state.b_sat) == (166_666_667, 10**9)
+
+
+@pytest.mark.parametrize(
+    ("dx", "a_is_input", "out", "counter_after"),
+    [
+        (333, True, 1_992, 1_000_000_006),
+        (1_000_000, False, 166_166, 1_000_003_004),
+        (1_000_000, True, 5_982_000, 1_000_018_000),
+    ],
+)
+def test_a_constant_sum_bin_quote(
+    dx: int,
+    a_is_input: bool,
+    out: int,
+    counter_after: int,
+) -> None:
+    assert _fills(one_bin(), BIN_STATE, a_is_input, dx) == out
+    assert _after(one_bin(), BIN_STATE, a_is_input, dx) == (counter_after, 0)
+
+
+@pytest.mark.parametrize(
+    ("dx", "out"),
+    [(1, 0), (2, 6), (3, 12), (166, 990), (167, 996), (168, 1_002)],
+)
+def test_the_fee_rounds_up_on_each_step(dx: int, out: int) -> None:
+    ladder = one_bin()
+    witness = find_witness(ladder, *BIN_STATE)
+    assert witness is not None
+    assert band_output(witness, ladder.bands[0], True, dx) == out
+    assert _fills(ladder, BIN_STATE, True, dx) == out
+
+
+def test_band_output_is_subadditive() -> None:
+    rng = random.Random(7)
+    for _ in range(500):
+        fee = (rng.randint(1, 999), rng.choice([1000, 997, 10_000]))
+        # A bin at price 1: a step pays its input less the fee.
+        ladder = Ladder.from_shape(
+            starts=[(1, 2)],
+            closing=(2, 1),
+            weights=[1],
+            curves=[CURVE_CONSTANT_SUM],
+            fees_buy=[fee],
+            fees_sell=[fee],
+            weight_total=1,
+        )
+        state = ladder.at(10**9, 0)
+        ra = state.a_sat // 2
+        rb = -(-(state.liquidity * ladder.bands[0].d - 2 * ra) // 2)
+        witness = find_witness(ladder, ra + state.ca, rb + state.cb)
+        assert witness is not None
+        band = ladder.bands[0]
+        dx = rng.randint(2, 10**6)
+        cuts = sorted(rng.sample(range(1, dx), min(rng.randint(1, 5), dx - 1)))
+        parts = [hi - lo for lo, hi in zip([0, *cuts], [*cuts, dx])]
+        whole = band_output(witness, band, True, dx)
+        assert sum(band_output(witness, band, True, p) for p in parts) <= whole
+        assert whole <= dx - 1
+
+
+EDGE_STATE = (5_618_482, 3_750_000)
+
+
+def test_find_witness_on_a_band_edge() -> None:
+    ladder = even_ladder(8)
+    assert is_witness(ladder, *EDGE_STATE, 999_999_900, 2)
+    assert is_witness(ladder, *EDGE_STATE, 999_999_786, 3)
+    witness = find_witness(ladder, *EDGE_STATE)
+    assert witness is not None
+    assert (witness.counter, witness.band) == (999_999_900, 2)
+
+
+@pytest.mark.parametrize(
+    ("dx", "a_is_input", "out", "band", "after"),
+    [
+        (3_750, False, 3_523, 3, (1_000_001_127, 3)),
+        (5_618, True, 5_941, 2, (1_000_001_759, 2)),
+    ],
+)
+def test_a_trade_from_an_edge_starts_in_the_band_it_enters(
+    dx: int,
+    a_is_input: bool,
+    out: int,
+    band: int,
+    after: tuple[int, int],
+) -> None:
+    ladder = even_ladder(8)
+    quote = banded_quote(ladder, *EDGE_STATE, dx, a_is_input)
+    assert (quote.amount_out, quote.spent, quote.bands) == (out, dx, (band,))
+    assert _after(ladder, EDGE_STATE, a_is_input, dx) == after
+
+
+def test_find_witness_on_a_mixed_ladder() -> None:
+    ladder = Ladder.from_shape(
+        starts=[(1, 1), (2, 1), (3, 1)],
+        closing=(4, 1),
+        weights=[1, 1, 1],
+        curves=[0, CURVE_CONSTANT_SUM, 0],
+        fees_buy=[(3, 1000)] * 3,
+        fees_sell=[(3, 1000)] * 3,
+        weight_total=3,
+    )
+    witness = find_witness(ladder, 41_666_666, 583_333_339)
+    assert witness is not None
+    assert (witness.counter, witness.band) == (1_000_000_001, 1)
+    state = witness.state
+    assert (state.ca, state.cb, state.liquidity) == (
+        27_777_778,
+        333_333_334,
+        333_333_333,
+    )
+
+
+def test_the_live_mainnet_witness_is_tight() -> None:
+    ladder = mainnet_ladder()
+    witness = find_witness(ladder, *LIVE)
+    assert witness is not None
+    assert (witness.counter, witness.band) == (60_139_362_879, 4)
+    assert witness.state.liquidity == 7_517_420_359
+    assert not achievable(ladder, *LIVE, witness.counter + 1, 4)
+    assert not is_witness(ladder, *LIVE, witness.counter - 1, 4)
+
+
+@pytest.mark.parametrize(
+    ("a_is_input", "spent", "out", "bands"),
+    [
+        (True, 432_827_908, 411_908_790, (4, 3, 2, 1, 0)),
+        (False, 340_860_312, 322_106_565, (4, 5, 6, 7)),
+    ],
+)
+def test_a_ledger_max_offer_fills_the_largest_offer_that_fills(
+    a_is_input: bool,
+    spent: int,
+    out: int,
+    bands: tuple[int, ...],
+) -> None:
+    ladder = mainnet_ladder()
+    drain = banded_quote(ladder, *LIVE, LEDGER_MAX, a_is_input)
+    assert (drain.spent, drain.amount_out, drain.bands) == (spent, out, bands)
+    assert _fills(ladder, LIVE, a_is_input, spent) == out
+    assert _fills(ladder, LIVE, a_is_input, spent + 1) == 0
+    assert fillable_input(ladder, *LIVE, a_is_input, LEDGER_MAX) == spent
+
+
+@pytest.mark.parametrize(
+    ("dx", "a_is_input", "out", "bands"),
+    [
+        (100, True, 99, (4,)),
+        (1_000, True, 1_006, (4,)),
+        (1_000_000, True, 1_006_447, (4,)),
+        (100_000_000, True, 99_333_603, (4, 3)),
+        (100, False, 98, (4,)),
+        (1_000, False, 987, (4,)),
+        (1_000_000, False, 987_378, (4,)),
+        (100_000_000, False, 97_463_840, (4, 5)),
+    ],
+)
+def test_mainnet_quotes(
+    dx: int,
+    a_is_input: bool,
+    out: int,
+    bands: tuple[int, ...],
+) -> None:
+    quote = banded_quote(mainnet_ladder(), *LIVE, dx, a_is_input)
+    assert (quote.amount_out, quote.spent, quote.bands) == (out, dx, bands)
+
+
+@pytest.mark.parametrize(
+    ("a_is_input", "cut", "outs"),
+    [
+        (True, 35_973_757, [36_037_771, 36_037_772, 0, 0, 36_037_773]),
+        (False, 58_104_297, [56_941_824, 56_941_825, 0, 0, 56_941_826]),
+    ],
+)
+def test_a_remainder_too_small_for_the_next_band_does_not_fill(
+    a_is_input: bool,
+    cut: int,
+    outs: list[int],
+) -> None:
+    ladder = mainnet_ladder()
+    got = [_fills(ladder, LIVE, a_is_input, dx) for dx in range(cut - 1, cut + 4)]
+    assert got == outs
+    assert fillable_input(ladder, *LIVE, a_is_input, cut + 2) == cut
+    assert fillable_input(ladder, *LIVE, a_is_input, cut + 3) == cut + 3
 
 
 def test_marginal_price_sits_inside_the_active_band() -> None:
-    ladder = p1_ladder()
-    witness = find_witness(ladder, *P1_RESERVES)
+    ladder = mainnet_ladder()
+    witness = find_witness(ladder, *LIVE)
     assert witness is not None
     band = ladder.bands[witness.band]
-    p_in, p_out = marginal_price(witness, band, True)  # B per A
+    p_in, p_out = marginal_price(witness, band, True)
     (p0, q0), (p1, q1) = band.lo, band.hi
-    # sqrt-price edges: lo^2 <= price <= hi^2, cross-multiplied.
     assert p0 * p0 * p_out <= p_in * q0 * q0
     assert p_in * q1 * q1 <= p1 * p1 * p_out
-    # The small-trade quote approaches the fee-adjusted marginal rate.
-    out = banded_quote(ladder, *P1_RESERVES, 100, True).amount_out
-    assert out <= 100 * p_in // p_out
-    assert out >= 100 * p_in * 997 // (p_out * 1000) - 1
-    flipped = marginal_price(witness, band, False)
-    assert flipped == (p_out, p_in)
-
-
-def test_a_constant_sum_bin_pays_at_its_fixed_price() -> None:
-    ladder = Ladder.from_shape(
-        starts=[(1, 1), (11, 10)],
-        closing=(12, 10),
-        weights=[1, 1],
-        curves=[CURVE_CONSTANT_SUM, 0],
-        fees_buy=[(0, 1), (0, 1)],
-        fees_sell=[(0, 1), (0, 1)],
-        weight_total=2,
-    )
-    # Band 0 is a bin priced at lo*hi = 1.1 B per A; build a state inside it.
-    counter = 10**9
-    state = ladder.at(counter, 0)
-    ra = state.a_sat // 2
-    rb = ceil_div(state.liquidity * ladder.bands[0].d - ra * 1 * 11, 10 * 10)
-    a, b = ra + state.ca, rb + state.cb
-    witness = find_witness(ladder, a, b)
-    assert witness is not None
-    assert witness.band == 0
-    assert marginal_price(witness, ladder.bands[0], True) == (11, 10)
-    assert band_output(witness, ladder.bands[0], True, 1_000) == 1_100
-    assert band_output(witness, ladder.bands[0], False, 1_100) == 1_000
+    assert marginal_price(witness, band, False) == (p_out, p_in)
 
 
 @pytest.mark.parametrize(
@@ -164,9 +300,7 @@ def test_a_constant_sum_bin_pays_at_its_fixed_price() -> None:
         ({"weight_total": 3}, "weights' sum"),
     ],
 )
-def test_malformed_shapes_are_rejected_as_create_rejects_them(
-    kwargs: dict, message: str
-) -> None:
+def test_malformed_shapes_are_rejected(kwargs: dict, message: str) -> None:
     starts = kwargs.get("starts", [(1, 1), (2, 1)])
     n = len(starts)
     weights = kwargs.get("weights", [1] * n)
@@ -185,7 +319,6 @@ def test_malformed_shapes_are_rejected_as_create_rejects_them(
         )
 
 
-# A ladder whose band 2 -> 3 edge re-derives a lower counter (all CL arcs).
 DROP_LADDER = {
     "starts": [
         (4, 10),
@@ -225,20 +358,21 @@ DROP_LADDER = {
 DROP_STATE = (428_916_515, 11_327_381)
 
 
-def test_a_quote_stops_where_crossing_would_lower_the_counter() -> None:
+def test_a_walk_continues_where_the_next_band_has_a_lower_counter() -> None:
     ladder = Ladder.from_shape(**DROP_LADDER)
-    start = find_witness(ladder, *DROP_STATE)
-    assert (start.band, start.counter) == (2, 4_777_717_382)
     quote = banded_quote(ladder, *DROP_STATE, 386_024_863, False)
-    # Band 2 is bought out; band 3 admits the edge only at counter 4_777_717_377,
-    # which one scoop cannot continue at, and band 2 has nothing left to sell.
-    assert quote.bands == (2,)
-    assert (quote.amount_out, quote.spent) == (12_515_654, 8_672_367)
-    assert is_witness(ladder, *quote.reserves_after, 4_777_717_377, 3)
-    assert banded_quote(ladder, *DROP_STATE, quote.spent, False).spent == quote.spent
+    assert quote.spent == 386_024_863
+    assert quote.amount_out == 202_183_112
+    assert [(s.witness.band, s.witness.counter) for s in quote.steps] == [
+        (2, 4_777_717_382),
+        (3, 4_777_717_377),
+        (4, 4_777_889_394),
+        (5, 4_777_889_407),
+        (6, 4_779_104_636),
+        (7, 4_779_257_448),
+    ]
 
 
-# A single constant-sum bin whose output drains to zero one unit past its bound.
 CS_BIN = {
     "starts": [(471, 1000)],
     "closing": (1459, 1000),
@@ -251,24 +385,13 @@ CS_BIN = {
 CS_BIN_STATE = (842_063, 244_667)
 
 
-def test_draining_the_last_band_stops_one_unit_short_of_an_unbounded_end() -> None:
+def test_the_last_unit_of_a_bin_is_not_deliverable() -> None:
     ladder = Ladder.from_shape(**CS_BIN)
-    start = find_witness(ladder, *CS_BIN_STATE)
-    assert start is not None
-    quote = banded_quote(ladder, *CS_BIN_STATE, 367_000, True)
-    # Paying all 244,667 B would leave A one unit past the bin's saturation at
-    # every counter the walk may end on, so the last unit of B is not deliverable.
-    assert quote.amount_out == 244_666
-    assert quote.spent < 367_000
-    end_a, end_b = quote.reserves_after
-    assert end_b == 1
-    state = ladder.at(start.counter, 0)
-    assert achievable(ladder, end_a, end_b, start.counter, 0)
-    assert end_a - state.ca <= state.a_sat
+    drain = banded_quote(ladder, *CS_BIN_STATE, LEDGER_MAX, True)
+    assert (drain.spent, drain.amount_out) == (356_040, 244_666)
+    assert _fills(ladder, CS_BIN_STATE, True, 367_000) == 0
 
 
-# A state three bands admit: band 4 is a sliver holding one unit of B, which no
-# input buys on its own (one unit of A buys two of B).
 SLIVER_LADDER = {
     "starts": [
         (69079, 80000),
@@ -311,19 +434,19 @@ SLIVER_LADDER = {
 SLIVER_STATE = (36_385, 2_346)
 
 
-def test_a_band_that_pays_nothing_hands_the_trade_to_the_next_band() -> None:
+def test_a_state_three_bands_admit() -> None:
     ladder = Ladder.from_shape(**SLIVER_LADDER)
     for band, counter in ((3, 926_473), (4, 926_483), (5, 926_463)):
         assert is_witness(ladder, *SLIVER_STATE, counter, band)
-    sell = banded_quote(ladder, *SLIVER_STATE, 10, True)
-    assert (sell.amount_out, sell.spent, sell.bands) == (15, 7, (3,))
-    buy = banded_quote(ladder, *SLIVER_STATE, 10, False)
-    assert (buy.amount_out, buy.spent, buy.bands) == (4, 10, (5,))
+    sells = [_fills(ladder, SLIVER_STATE, True, dx) for dx in range(1, 11)]
+    assert sells == [0, 2, 4, 6, 9, 11, 13, 15, 0, 0]
+    assert banded_quote(ladder, *SLIVER_STATE, 8, True).bands == (3,)
+    assert fillable_input(ladder, *SLIVER_STATE, True, 10) == 8
+    buys = [_fills(ladder, SLIVER_STATE, False, dx) for dx in range(1, 11)]
+    assert buys == [0, 0, 0, 1, 1, 2, 2, 3, 3, 3]
+    assert banded_quote(ladder, *SLIVER_STATE, 10, False).bands == (5,)
 
 
-# Draining band 0 (selling A) leaves a final boundary the walk may end at only at
-# some inputs: offers that pay the whole B reserve fill in runs of about 69, with
-# runs of about 33 between them that do not.
 FLICKER_LADDER = {
     "starts": [(9_664, 1_000_000), (573_249, 1_000_000), (588_345, 1_000_000)],
     "closing": (598_712, 1_000_000),
@@ -336,54 +459,316 @@ FLICKER_LADDER = {
 FLICKER_STATE = (15_680_407_428, 267_537)
 
 
-def _fills(
-    ladder: Ladder,
-    state: tuple[int, int],
-    a_is_input: bool,
-    dx: int,
-) -> int:
-    """The output ``dx`` buys when one scoop absorbs all of it, else ``0``."""
-    quote = banded_quote(ladder, *state, dx, a_is_input)
-    return quote.amount_out if quote.spent == dx else 0
-
-
-def test_fillable_input_steps_down_to_the_last_offer_that_fills() -> None:
+def test_fillable_input_steps_down_over_offers_that_do_not_fill() -> None:
     ladder = Ladder.from_shape(**FLICKER_LADDER)
-    drain = banded_quote(ladder, *FLICKER_STATE, 2**64 - 1, True)
-    assert (drain.spent, drain.amount_out) == (2_755_272_798, FLICKER_STATE[1])
+    drain = banded_quote(ladder, *FLICKER_STATE, LEDGER_MAX, True)
+    assert (drain.spent, drain.amount_out) == (2_755_272_799, FLICKER_STATE[1])
     for dx, want in [
         (2_755_272_652, 2_755_272_652),
         (2_755_272_653, 2_755_272_652),
         (2_755_272_700, 2_755_272_700),
         (2_755_272_787, 2_755_272_754),
-        (2_755_272_798, 2_755_272_798),
-        (2_755_272_799, 2_755_272_798),
+        (2_755_272_799, 2_755_272_799),
+        (2_755_272_800, 2_755_272_799),
     ]:
         assert fillable_input(ladder, *FLICKER_STATE, True, dx) == want
         assert _fills(ladder, FLICKER_STATE, True, want) == FLICKER_STATE[1]
-    # The walk's own cut of an unfilled offer lands many runs lower.
-    cut = banded_quote(ladder, *FLICKER_STATE, 2_755_272_653, True)
-    assert cut.spent == 2_755_268_274
     assert not any(
         _fills(ladder, FLICKER_STATE, True, dx)
         for dx in range(2_755_272_755, 2_755_272_788)
     )
+    # An offer that does not fill quotes the largest part of it that does.
+    cut = banded_quote(ladder, *FLICKER_STATE, 2_755_272_653, True)
+    assert (cut.spent, cut.amount_out) == (2_755_272_652, FLICKER_STATE[1])
 
 
-def test_fillable_input_derives_its_start_and_drain() -> None:
-    ladder = p1_ladder()
+def test_fillable_input_without_a_drain() -> None:
+    ladder = mainnet_ladder()
     for a_is_input in (True, False):
-        start = directed_witness(ladder, *P1_RESERVES, a_is_input)
-        drain = banded_quote(ladder, *P1_RESERVES, 2**64 - 1, a_is_input, start)
-        for dx in (1, 2, 1_000, 5_000_000, drain.spent, drain.spent + 1):
-            assert fillable_input(
-                ladder, *P1_RESERVES, a_is_input, dx
-            ) == fillable_input(ladder, *P1_RESERVES, a_is_input, dx, start, drain)
-    # One tOKENA buys nothing; no offer fills on an empty pool or for nothing.
-    assert fillable_input(ladder, *P1_RESERVES, True, 1) == 0
-    assert fillable_input(ladder, *P1_RESERVES, True, 2) == 2
-    assert fillable_input(ladder, *P1_RESERVES, True, 0) == 0
+        drain = banded_quote(ladder, *LIVE, LEDGER_MAX, a_is_input)
+        for dx in (1, 2, 1_000, 50_000_000, drain.spent, drain.spent + 1):
+            assert fillable_input(ladder, *LIVE, a_is_input, dx) == fillable_input(
+                ladder, *LIVE, a_is_input, dx, drain=drain
+            )
+    assert fillable_input(ladder, *LIVE, True, 1) == 0
+    assert fillable_input(ladder, *LIVE, True, 2) == 2
+    assert fillable_input(ladder, *LIVE, True, 0) == 0
     assert fillable_input(ladder, 0, 0, True, 1_000) == 0
+
+
+FAR_FILLS = [
+    (
+        {
+            "starts": [(4_766_332_660_905, 10**12)],
+            "closing": (4_766_332_660_908, 10**12),
+            "weights": [7],
+            "curves": [CURVE_CONSTANT_SUM],
+            "fees_buy": [(999, 1000)],
+            "fees_sell": [(999, 1000)],
+            "weight_total": 7,
+        },
+        (261_602_428, 1_575_572_948),
+        False,
+        (3_630_407_866_708, 159_803_659),
+    ),
+    (
+        {
+            "starts": [
+                (1_000, 10**9),
+                (1_050, 10**9),
+                (1_100, 10**9),
+                (1_150, 10**9),
+            ],
+            "closing": (1_200, 10**9),
+            "weights": [1, 1, 1, 1],
+            "curves": [0, 0, CURVE_CONSTANT_SUM, CURVE_CONSTANT_SUM],
+            "fees_buy": [(5, 1000)] * 4,
+            "fees_sell": [(5, 1000)] * 4,
+            "weight_total": 4,
+        },
+        (20_656_113_166_697, 16),
+        True,
+        (5_372_958_113_066, 5),
+    ),
+]
+
+
+@pytest.mark.parametrize(("shape", "state", "a_is_input", "fill"), FAR_FILLS)
+def test_fillable_input_far_below_the_drain(
+    shape: dict,
+    state: tuple[int, int],
+    a_is_input: bool,
+    fill: tuple[int, int],
+) -> None:
+    ladder = Ladder.from_shape(**shape)
+    drain = banded_quote(ladder, *state, LEDGER_MAX, a_is_input)
+    assert (drain.spent, drain.amount_out) == fill
+    spent = fill[0]
+    for dx in (spent, spent + 1, spent + 1_000, spent + 10**9):
+        assert fillable_input(ladder, *state, a_is_input, dx, drain=drain) == spent
+        quote = banded_quote(ladder, *state, dx, a_is_input, drain=drain)
+        assert (quote.spent, quote.amount_out) == fill
+
+
+NARROW_LADDER = {
+    "starts": [(1_149_439_797_896 + k, 10**12) for k in (0, 1, 3, 4, 5)],
+    "closing": (1_149_439_797_902, 10**12),
+    "weights": [2, 1, 1, 100, 1],
+    "curves": [0, 0, CURVE_CONSTANT_SUM, CURVE_CONSTANT_SUM, 0],
+    "fees_buy": [(25, 10000), (5, 10000), (3, 1000), (7, 997), (999, 1000)],
+    "fees_sell": [(25, 10000), (5, 10000), (999, 1000), (0, 1), (1, 100)],
+    "weight_total": 105,
+}
+
+SKIPPED_BAND_FILLS = [
+    (NARROW_LADDER, (3, 17), True, 15, (14, 16)),
+    (NARROW_LADDER, (3, 17), True, 87, (16, 17)),
+    (NARROW_LADDER, (3, 17), True, 991, (16, 17)),
+    (NARROW_LADDER, (3, 17), True, 2_012, (2_011, 16)),
+    (
+        {
+            "starts": [
+                (709_475_814, 10**9),
+                (709_769_837, 10**9),
+                (710_118_630, 10**9),
+                (725_568_297, 10**9),
+                (741_069_719, 10**9),
+                (754_712_463, 10**9),
+                (764_987_943, 10**9),
+                (766_237_895, 10**9),
+                (956_023_495, 10**9),
+            ],
+            "closing": (1_043_329_861, 10**9),
+            "weights": [7, 100, 2, 3, 1, 3, 100, 7, 100],
+            "curves": [0, 0, 1, 0, 0, 0, 0, 0, 1],
+            "fees_buy": [
+                (5, 10000),
+                (1, 100),
+                (5, 10000),
+                (25, 10000),
+                (999, 1000),
+                (5, 10000),
+                (999, 1000),
+                (11, 1009),
+                (1, 10),
+            ],
+            "fees_sell": [
+                (5, 10000),
+                (1, 100),
+                (5, 10000),
+                (25, 10000),
+                (999, 1000),
+                (5, 10000),
+                (25, 10000),
+                (5, 10000),
+                (1, 10),
+            ],
+            "weight_total": 323,
+        },
+        (111, 0),
+        False,
+        321,
+        (121, 111),
+    ),
+    (
+        {
+            "starts": [
+                (3_839_757, 10**6),
+                (4_006_171, 10**6),
+                (4_012_935, 10**6),
+                (4_014_454, 10**6),
+                (4_830_309, 10**6),
+                (4_837_826, 10**6),
+            ],
+            "closing": (4_852_449, 10**6),
+            "weights": [1, 2, 100, 199, 199, 1],
+            "curves": [0, 0, 0, 1, 0, 1],
+            "fees_buy": [
+                (1, 100),
+                (999, 1000),
+                (25, 10000),
+                (999, 1000),
+                (999, 1000),
+                (3, 1000),
+            ],
+            "fees_sell": [
+                (0, 1),
+                (999, 1000),
+                (25, 10000),
+                (999, 1000),
+                (1, 100),
+                (1, 100),
+            ],
+            "weight_total": 502,
+        },
+        (18, 1),
+        False,
+        130,
+        (33, 1),
+    ),
+    (
+        {
+            "starts": [
+                (1_826, 1000),
+                (1_828, 1000),
+                (1_848, 1000),
+                (1_859, 1000),
+                (1_881, 1000),
+                (2_641, 1000),
+            ],
+            "closing": (2_661, 1000),
+            "weights": [1, 3, 3, 2, 1, 199],
+            "curves": [0, 1, 0, 1, 1, 0],
+            "fees_buy": [
+                (11, 1009),
+                (999, 1000),
+                (5, 10000),
+                (999, 1000),
+                (5, 10000),
+                (999, 1000),
+            ],
+            "fees_sell": [
+                (3, 1000),
+                (1, 10),
+                (5, 10000),
+                (11, 1009),
+                (25, 10000),
+                (999, 1000),
+            ],
+            "weight_total": 209,
+        },
+        (18, 2),
+        False,
+        109,
+        (28, 4),
+    ),
+    (
+        {
+            "starts": [
+                (4_876_081_402, 10**9),
+                (5_021_767_720, 10**9),
+                (5_022_767_999, 10**9),
+                (5_045_357_133, 10**9),
+                (5_046_567_689, 10**9),
+                (5_059_915_595, 10**9),
+            ],
+            "closing": (5_125_320_258, 10**9),
+            "weights": [1, 199, 100, 1, 199, 100],
+            "curves": [1, 0, 0, 1, 1, 1],
+            "fees_buy": [
+                (0, 1),
+                (999, 1000),
+                (5, 10000),
+                (1, 10),
+                (11, 1009),
+                (3, 1000),
+            ],
+            "fees_sell": [
+                (0, 1),
+                (999, 1000),
+                (5, 10000),
+                (7, 997),
+                (5, 10000),
+                (3, 1000),
+            ],
+            "weight_total": 600,
+        },
+        (2, 1),
+        False,
+        201,
+        (104, 2),
+    ),
+    (
+        {
+            "starts": [(775_850 + k, 10**6) for k in (0, 1, 3, 8, 9, 11, 12, 13)],
+            "closing": (775_864, 10**6),
+            "weights": [1, 1, 199, 2, 7, 7, 2, 1],
+            "curves": [1, 0, 0, 0, 0, 0, 0, 0],
+            "fees_buy": [
+                (1, 10),
+                (999, 1000),
+                (5, 10000),
+                (1, 10),
+                (0, 1),
+                (25, 10000),
+                (11, 1009),
+                (5, 10000),
+            ],
+            "fees_sell": [
+                (999, 1000),
+                (999, 1000),
+                (25, 10000),
+                (0, 1),
+                (0, 1),
+                (25, 10000),
+                (11, 1009),
+                (5, 10000),
+            ],
+            "weight_total": 220,
+        },
+        (2, 1),
+        False,
+        71,
+        (4, 2),
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("shape", "state", "a_is_input", "offer", "fill"),
+    SKIPPED_BAND_FILLS,
+)
+def test_fillable_input_past_a_band_that_pays_nothing(
+    shape: dict,
+    state: tuple[int, int],
+    a_is_input: bool,
+    offer: int,
+    fill: tuple[int, int],
+) -> None:
+    ladder = Ladder.from_shape(**shape)
+    assert fillable_input(ladder, *state, a_is_input, offer) == fill[0]
+    quote = banded_quote(ladder, *state, offer, a_is_input)
+    assert (quote.spent, quote.amount_out) == fill
 
 
 def assert_fillable_input_is_the_largest_fill(
@@ -393,15 +778,10 @@ def assert_fillable_input_is_the_largest_fill(
     edges: list[int],
     width: int,
 ) -> tuple[int, int]:
-    """Check ``fillable`` on every offer near 1, each edge and ``cap_in``.
+    """Check ``fillable`` against a scan of ``output`` near 1, each edge and ``cap_in``.
 
-    ``output(x)`` is what an offer of ``x`` buys when it fills, else ``0``. The
-    offers within ``width`` of each point are taken in ascending order. A run of
-    them opens with the largest filling offer below it, found by probing every
-    offer downward; each filling offer of the run then replaces it. So
-    ``fillable(x)`` must fill, no offer between it and ``min(x, cap_in)`` fills,
-    and no filling offer up to ``x`` buys more. Returns how many offers were
-    checked and how many of those up to ``cap_in`` do not fill.
+    ``output(x)`` is what ``x`` buys when it fills, else ``0``. Returns how many
+    offers were checked and how many up to ``cap_in`` do not fill.
     """
     offers = sorted(
         {
@@ -436,25 +816,51 @@ def test_fillable_input_is_the_largest_offer_that_fills_on_random_ladders(
 ) -> None:
     checked, unfilled = 0, 0
     for _shape, ladder, state in random_cases(seed=20261012, count=60):
-        start = directed_witness(ladder, *state, a_is_input)
-        if start is None:
-            assert fillable_input(ladder, *state, a_is_input, 10**9) == 0
-            continue
-        drain = banded_quote(ladder, *state, 2**64 - 1, a_is_input, start)
+        drain = banded_quote(ladder, *state, LEDGER_MAX, a_is_input)
         lad, at = ladder, state
         edges = list(accumulate(step.amount_in for step in drain.steps))
 
         def output(dx: int) -> int:
-            quote = banded_quote(lad, *at, dx, a_is_input, start, drain)
+            quote = banded_quote(lad, *at, dx, a_is_input, drain=drain)
             return quote.amount_out if quote.spent == dx else 0
 
         def fillable(dx: int) -> int:
-            return fillable_input(lad, *at, a_is_input, dx, start, drain)
+            return fillable_input(lad, *at, a_is_input, dx, drain=drain)
 
         counts = assert_fillable_input_is_the_largest_fill(
             fillable, output, drain.spent, edges, 32
         )
         checked, unfilled = checked + counts[0], unfilled + counts[1]
-        assert fillable(2**64 - 1) == drain.spent
+        assert fillable(LEDGER_MAX) == drain.spent
     assert checked > 8_000
-    assert unfilled > 100
+    assert unfilled > 50
+
+
+@pytest.mark.parametrize("a_is_input", [True, False])
+def test_every_step_of_a_quote_is_admissible(a_is_input: bool) -> None:
+    rng = random.Random(11)
+    steps = 0
+    for _shape, ladder, state in random_cases(seed=20261128, count=80):
+        drain = banded_quote(ladder, *state, LEDGER_MAX, a_is_input)
+        if drain.spent == 0:
+            continue
+        for dx in {drain.spent, *(rng.randint(1, drain.spent) for _ in range(6))}:
+            quote = banded_quote(ladder, *state, dx, a_is_input, drain=drain)
+            a, b = state
+            for step in quote.steps:
+                witness = step.witness
+                assert is_witness(ladder, a, b, witness.counter, witness.band)
+                band = ladder.bands[witness.band]
+                out = band_output(witness, band, a_is_input, step.amount_in)
+                assert 0 < step.amount_out == out
+                assert out <= (witness.rb if a_is_input else witness.ra)
+                a, b = (
+                    (a + step.amount_in, b - out)
+                    if a_is_input
+                    else (a - out, b + step.amount_in)
+                )
+                assert find_witness(ladder, a, b) is not None
+                steps += 1
+            assert (a, b) == quote.reserves_after
+            assert quote.spent == sum(step.amount_in for step in quote.steps)
+    assert steps > 500
