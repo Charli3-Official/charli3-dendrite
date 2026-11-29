@@ -53,7 +53,7 @@ The deployed order packages are ``basic`` (:data:`BasicConstraint`, four kinds)
 and ``strategy``, each paired with the fee constraint. The deployed invariant
 modules are constant-sum and stableswap on every network, and banded
 concentrated liquidity (:class:`BandedCLConfig`, the ``banded_cl`` kind) on
-preview and preprod.
+mainnet.
 
 Two derivations the contracts pin are reproduced here: a pool's ``identifier``
 is the first 28 bytes of the blake2b-256 of the serialised seed output reference
@@ -336,6 +336,13 @@ class PoolState(PlutusData):
     preminted_lp: int
 
 
+def _opaque_data(value: object) -> RawPlutusData:
+    """``value`` as :class:`~pycardano.RawPlutusData`, a bare list included."""
+    if isinstance(value, list):
+        return RawPlutusData(IndefiniteList(value))
+    return RawPlutusData.from_primitive(value)  # type: ignore[arg-type]
+
+
 @dataclass
 class TranscriptEntry(PlutusData):
     """One scoop step (constructor 0).
@@ -352,7 +359,9 @@ class TranscriptEntry(PlutusData):
     state_after: PoolState
     fee_budget: int
     operation_tag: int
-    operation_data: RawPlutusData
+    operation_data: RawPlutusData = dataclasses.field(
+        metadata={"object_hook": _opaque_data},
+    )
 
 
 @dataclass
@@ -1108,21 +1117,6 @@ class ConstantSumConfig(PlutusData):
 
 
 @dataclass
-class ConcentratedLiquidityConfig(PlutusData):
-    """Concentrated-liquidity module config (constructor 0): one band.
-
-    ``sqrt_price_a`` / ``sqrt_price_b`` are the band bounds (kept as exact integer
-    rationals; the on-chain math is pure integer cross-products). ``fee`` is the
-    swap fee.
-    """
-
-    CONSTR_ID = 0
-    sqrt_price_a: Rational
-    sqrt_price_b: Rational
-    fee: Rational
-
-
-@dataclass
 class BandSpec(PlutusData):
     """One band of a banded concentrated-liquidity ladder (constructor 0).
 
@@ -1147,15 +1141,11 @@ class BandSpec(PlutusData):
 class BandedCLConfig(PlutusData):
     """Banded concentrated-liquidity module config (constructor 0): the ladder.
 
-    ``bands`` are in ascending price order and share edges, so the ladder stores
-    ``N + 1`` edges (each band's ``start`` plus ``closing``) and no edge twice.
-    ``index`` is the ladder index: one ``(Int, Int)`` entry per band, the
-    cumulative saturation coefficients for the bands above and below it in
-    fixed point at ``2**64``, rounded up per coefficient. It is a pure function
-    of the bands (``banded_cl_ladder(...).index``) that Create pins and a spend
-    reads instead of walking the ladder; it is modelled as an
-    :class:`~pycardano.IndefiniteList` of 2-element lists because an Aiken
-    2-tuple is a bare array. ``weight_total`` is exactly the weights' sum.
+    ``bands`` are in ascending price order; the last band closes at ``closing``.
+    ``index`` has one ``(Int, Int)`` entry per band, the cumulative saturation
+    coefficients in fixed point at ``2**64``, derived from the bands
+    (``banded_cl_ladder(...).index``). ``weight_total`` is the weights' sum and
+    ``ext`` a reserved field, ``Void``.
     """
 
     CONSTR_ID = 0
@@ -1163,13 +1153,10 @@ class BandedCLConfig(PlutusData):
     index: IndefiniteList
     closing: Rational
     weight_total: int
+    ext: RawPlutusData
 
     def __post_init__(self) -> None:
-        """Type the decoded band and index entries; keep both lists indefinite.
-
-        An Aiken ``List`` serialises indefinite, and the config is hashed
-        off-datum, so both lists must stay indefinite to reproduce the commitment.
-        """
+        """Type the decoded band and index entries; keep both lists indefinite."""
         super().__post_init__()
         self.bands = IndefiniteList(
             [
@@ -1373,14 +1360,13 @@ StableSwapRedeemer = Union[StableSwapCreate, StableSwapOperate, StableSwapDestro
 class BandedCLEntry(PlutusData):
     """One pool the banded CL module operates on (constructor 0).
 
-    ``config`` is the full ladder the pool input commits to; ``counter`` and
-    ``active_band`` are the witness pair for the pool INPUT's reserves, which
-    the module re-derives and checks (they are stored nowhere).
+    ``config_index`` selects the pool's ladder in :attr:`BandedCLOperate.configs`;
+    ``counter`` and ``active_band`` are the witness of the pool input's reserves.
     """
 
     CONSTR_ID = 0
     pool_oref: OutputReference
-    config: BandedCLConfig
+    config_index: int
     counter: int
     active_band: int
 
@@ -1401,10 +1387,31 @@ class BandedCLCreate(PlutusData):
 
 @dataclass
 class BandedCLOperate(PlutusData):
-    """Banded CL module ``Operate`` (constructor 1)."""
+    """Banded CL module ``Operate`` (constructor 1): entries and their ladders."""
 
     CONSTR_ID = 1
-    entries: list[BandedCLEntry]
+    entries: IndefiniteList
+    configs: IndefiniteList
+
+    def __post_init__(self) -> None:
+        """Type the decoded entries and configs; keep both lists indefinite."""
+        super().__post_init__()
+        self.entries = IndefiniteList(
+            [
+                e if isinstance(e, BandedCLEntry) else BandedCLEntry.from_primitive(e)
+                for e in _list_items(self.entries)
+            ],
+        )
+        self.configs = IndefiniteList(
+            [
+                c if isinstance(c, BandedCLConfig) else BandedCLConfig.from_primitive(c)
+                for c in _list_items(self.configs)
+            ],
+        )
+
+    def config_of(self, entry: BandedCLEntry) -> BandedCLConfig:
+        """The ladder ``entry`` selects."""
+        return self.configs[entry.config_index]
 
 
 @dataclass
@@ -1898,12 +1905,17 @@ def _validator_hashes(title: str) -> frozenset[bytes]:
 _BASIC_ORDER_HASHES: frozenset[bytes] = _validator_hashes("basic_order.withdraw")
 _STRATEGY_ORDER_HASHES: frozenset[bytes] = _validator_hashes("strategy_order.withdraw")
 
-# A module validator's blueprint title: ``<kind>.withdraw``, or
-# ``<kind>.withdraw.superseded<N>`` for a build pools were upgraded off.
-_MODULE_TITLE = re.compile(r"(?P<kind>.+)\.withdraw(?:\.superseded\d+)?")
-# A module whose upstream title stem is not its kind's name.
-_MODULE_KIND_ALIASES = {"banded_concentrated_liquidity": "banded_cl"}
-_BANDED_CL_TITLE = "banded_concentrated_liquidity.withdraw"
+# A module validator's title: ``<kind>.withdraw``, optionally ``.audited`` or
+# ``.rev<N>`` (the same kind), then ``.superseded<N>`` for a replaced build.
+_MODULE_TITLE = re.compile(
+    r"(?P<kind>[a-z_]+)\.withdraw(?:\.audited)?(?:\.rev\d+)?(?:\.superseded\d+)?",
+)
+# Title stems that are not the kind's name.
+_MODULE_KIND_ALIASES = {
+    "concentrated_liquidity": "banded_cl",
+    "banded_concentrated_liquidity": "banded_cl",
+}
+_BANDED_CL_TITLE = "concentrated_liquidity.withdraw"
 
 
 @dataclass(frozen=True)
@@ -1962,10 +1974,9 @@ class SundaeV4Deployment:
     def module_kind(self, script_hash: bytes) -> str | None:
         """The module kind (``constant_sum``, ``stableswap``, ...) of a withdraw script.
 
-        Module validators are registered under ``<kind>.withdraw``, and a build that
-        pools were upgraded off under ``<kind>.withdraw.superseded<N>``; anything
-        else (the vault, order and settings validators) is not a module. The
-        upstream ``banded_concentrated_liquidity`` titles are the ``banded_cl`` kind.
+        Module validators are registered under ``<kind>.withdraw``, optionally
+        with ``.audited``, ``.rev<N>`` or ``.superseded<N>``; anything else is not
+        a module. ``concentrated_liquidity`` titles are the ``banded_cl`` kind.
         """
         for title, applied in self.validators.items():
             if bytes.fromhex(applied) != script_hash:
@@ -2084,7 +2095,6 @@ INVARIANT_MODULE_KINDS: frozenset[str] = frozenset(
     {
         "constant_sum",
         "constant_product",
-        "concentrated_liquidity",
         "stableswap",
         "banded_cl",
     },
@@ -2107,24 +2117,22 @@ def _reserve_unit(asset_class: AssetClass) -> str:
 _CONFIG_TYPES: dict[str, type[PlutusData]] = {
     "constant_sum": ConstantSumConfig,
     "constant_product": ConstantProductConfig,
-    "concentrated_liquidity": ConcentratedLiquidityConfig,
     "fee_split": FeeSplitConfig,
     "stableswap": StableSwapConfig,
     "banded_cl": BandedCLConfig,
 }
 _CREATE_TAG = 121  # constructor 0
 _OPERATE_TAG = 122  # constructor 1
-# The superseded banded CL config: bands, closing, weight_total (no index).
-_INDEX_LESS_BANDED_FIELDS = 3
 
 
 def _config_candidates(data_cbor: str, kind: str | None) -> list[Any]:
     """Config preimages a module redeemer may carry.
 
     A ``Create`` redeemer (constructor 0) carries the config as its first
-    field; an ``Operate`` redeemer (constructor 1) carries one
-    ``[pool_oref, config]`` entry per pool. Known kinds are decoded to their
-    typed config; others stay :class:`~pycardano.RawPlutusData`.
+    field. An ``Operate`` redeemer (constructor 1) carries one
+    ``[pool_oref, config, ...]`` entry per pool; the banded CL module's carries
+    ``[entries, configs]``. Known kinds are decoded to their typed config;
+    others stay :class:`~pycardano.RawPlutusData`.
     """
     raw = RawPlutusData.from_cbor(bytes.fromhex(data_cbor))
     tag = raw.data
@@ -2133,6 +2141,8 @@ def _config_candidates(data_cbor: str, kind: str | None) -> list[Any]:
     fields = _list_items(tag.value)
     if tag.tag == _CREATE_TAG and fields:
         payloads = [fields[0]]
+    elif tag.tag == _OPERATE_TAG and kind == "banded_cl":
+        payloads = _list_items(fields[1]) if len(fields) > 1 else []
     elif tag.tag == _OPERATE_TAG and fields:
         payloads = [
             _list_items(entry.value)[1]
@@ -2152,62 +2162,6 @@ def _config_candidates(data_cbor: str, kind: str | None) -> list[Any]:
                 continue
         candidates.append(candidate)
     return candidates
-
-
-def _lift_index_less(fields: list) -> BandedCLConfig | None:
-    """The current-build config of an index-less ``[bands, closing, weight_total]``.
-
-    ``None`` when the fields are not that shape or fail the module's Create-time
-    checks.
-    """
-    bands_raw, closing_raw, weight_total = fields
-    if not isinstance(bands_raw, (list, IndefiniteList)) or not bands_raw:
-        return None
-    if not isinstance(weight_total, int) or isinstance(weight_total, bool):
-        return None
-    try:
-        bands = [BandSpec.from_primitive(band) for band in _list_items(bands_raw)]
-        closing = Rational.from_primitive(closing_raw)
-        ladder = banded_cl_ladder(bands, closing, weight_total)
-    except (DeserializeException, TypeError, ValueError, KeyError):
-        return None
-    return BandedCLConfig(
-        bands=IndefiniteList(bands),
-        index=IndefiniteList([IndefiniteList(list(entry)) for entry in ladder.index]),
-        closing=closing,
-        weight_total=weight_total,
-    )
-
-
-def _index_less_banded_configs(data_cbor: str) -> list[BandedCLConfig]:
-    """Index-less banded CL configs anywhere in a redeemer, lifted to the current shape.
-
-    The superseded build of the banded CL module committed to a constructor-0
-    ``[bands, closing, weight_total]`` with no ladder index. A vault moved off
-    that build commits to the same ladder with its index, and the transaction
-    that moves it may carry only the index-less shape, in a redeemer of a script
-    the manifest does not list. Every constructor-0 term of that shape is lifted
-    by computing its index; the caller accepts one only on a commitment match.
-    """
-    try:
-        stack: list[Any] = [RawPlutusData.from_cbor(bytes.fromhex(data_cbor)).data]
-    except (DeserializeException, TypeError, ValueError, cbor2.CBORDecodeError):
-        return []
-    out: list[BandedCLConfig] = []
-    while stack:
-        term = stack.pop()
-        if isinstance(term, CBORTag):
-            if not isinstance(term.value, (list, IndefiniteList)):
-                continue
-            fields = _list_items(term.value)
-            if term.tag == _CREATE_TAG and len(fields) == _INDEX_LESS_BANDED_FIELDS:
-                config = _lift_index_less(fields)
-                if config is not None:
-                    out.append(config)
-            stack.extend(reversed(fields))
-        elif isinstance(term, (list, IndefiniteList)):
-            stack.extend(reversed(_list_items(term)))
-    return out
 
 
 def _rate_update_rates(
@@ -2254,10 +2208,7 @@ def _matching_config(
     producing transaction's own redeemers and, failing that, each past
     transaction's redeemers visited while walking the pool NFT's history. For a
     stableswap module, each candidate is also tried with the rates of every
-    rate-update step in the same transaction. For a banded CL module, when no
-    module redeemer matches, every index-less config in any of the transaction's
-    redeemers is lifted and tried (see :func:`_index_less_banded_configs`). Only a
-    hash match is accepted.
+    rate-update step in the same transaction. Only a hash match is accepted.
     """
     rate_sets = _rate_update_rates(records, pool_hash) if kind == "stableswap" else []
     for record in records:
@@ -2272,11 +2223,6 @@ def _matching_config(
                 variant = dataclasses.replace(candidate, rates=IndefiniteList(rates))
                 if module_config_hash(variant) == commitment:
                     return variant
-    if kind == "banded_cl":
-        for record in records:
-            for lifted in _index_less_banded_configs(record.data_cbor):
-                if module_config_hash(lifted) == commitment:
-                    return lifted
     return None
 
 
@@ -3524,6 +3470,7 @@ class SundaeV4ConstantSumPool(_SundaeV4BoundPool, AbstractMultiAssetPoolState):
 # A two-asset pool prices exactly two reserves; a ledger quantity is below 2**64.
 _TWO_ASSETS = 2
 _LEDGER_MAX = 2**64 - 1
+_MAX_RATIONAL = 2**64
 
 
 class _SundaeV4TwoAssetPool(_SundaeV4BoundPool):
@@ -3890,27 +3837,12 @@ class SundaeV4StableSwapPool(_SundaeV4TwoAssetPool, AbstractMultiAssetPoolState)
 class SundaeV4BandedCLPool(_SundaeV4TwoAssetPool, AbstractMultiAssetPoolState):
     """The banded concentrated-liquidity module bound to a vault on one action tag.
 
-    Two reserves: asset A is the vault's first declared reserve and asset B its
-    second, and price means B per A. The config is a ladder of sqrt-price bands
-    (:class:`BandedCLConfig`); the pool stores no price and no active band, so
-    both are derived from the reserves by the band proof (:meth:`witness`),
-    exactly as the on-chain module re-derives them on every spend. A swap prices
-    against the active band and crosses into the next band when it exhausts
-    that band's holding of the output asset, so even a small trade near a band
-    edge uses two bands. ``reserves`` and ``total_lp`` are a snapshot of the
-    vault's at construction, so :meth:`apply_swap` never mutates the vault.
-
-    Every quote is the exact integer the chain pays (floor division in the
-    pool's favour at every step; see
-    :mod:`~charli3_dendrite.dexs.amm.sundae_v4_banded_cl_math`), so an order's
-    ``min_received`` set from it, less slippage, is what a scooper can fill. An
-    offer one scoop cannot fill in full (the ladder runs out, or a crossing
-    would lower the ladder counter) quotes zero, as a constant-sum step does;
-    :meth:`quote` reports how much of it the ladder absorbs, and
-    :meth:`get_amount_in` only names offers it absorbs in full. Only the current
-    build of the module is priced, and not a vault whose trade action also binds
-    a module the manifest does not know, such as an oracle-enabled banded pool's
-    oracle module.
+    Asset A is the vault's first declared reserve and asset B its second; price
+    is B per A. The active band and counter are derived from the reserves
+    (:meth:`witness`). Quotes are exact integers (see
+    :mod:`~charli3_dendrite.dexs.amm.sundae_v4_banded_cl_math`). An offer that
+    does not fill in full quotes zero. ``reserves`` and ``total_lp`` are a
+    snapshot of the vault's.
     """
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
@@ -3935,11 +3867,8 @@ class SundaeV4BandedCLPool(_SundaeV4TwoAssetPool, AbstractMultiAssetPoolState):
         """Bind the banded CL module's ``config`` to ``vault`` on action ``tag``.
 
         Raises:
-            InvalidPoolError: the binding is refused (:meth:`_check_binding`),
-                ``config`` is not a :class:`BandedCLConfig`, the vault does not
-                declare exactly two reserves, its datum order and reserve units
-                disagree, the ladder fails the module's shape checks, or the
-                config's index is not the one its bands derive.
+            InvalidPoolError: the binding is refused (:meth:`_check_binding`) or
+                the vault or config is not a valid banded pool.
         """
         cls._check_binding(vault, tag)
         if not isinstance(config, BandedCLConfig):
@@ -3965,28 +3894,43 @@ class SundaeV4BandedCLPool(_SundaeV4TwoAssetPool, AbstractMultiAssetPoolState):
         if committed != list(ladder.index):
             msg = "SundaeV4BandedCLPool: the config's index is not its bands' index."
             raise InvalidPoolError(msg)
+        rationals = [config.closing] + [
+            r for band in bands for r in (band.start, band.fee_buy, band.fee_sell)
+        ]
+        if any(max(int(r.num), int(r.den)) > _MAX_RATIONAL for r in rationals):
+            msg = "SundaeV4BandedCLPool: a ladder rational exceeds 2**64."
+            raise InvalidPoolError(msg)
+        if config.ext.to_cbor() != _void().to_cbor():
+            msg = "SundaeV4BandedCLPool: the config's ext is not Void."
+            raise InvalidPoolError(msg)
         return cls(vault=vault, tag=tag, config=config, ladder=ladder, **snapshot)
 
     @classmethod
     def _check_binding(cls, vault: SundaeV4Vault, tag: int) -> None:
-        """Refuse a superseded build of the module, or a module the manifest lacks.
-
-        Only the current build of the banded CL module is priced: a superseded
-        build commits to an older config shape. A trade action that also binds a
-        module the deployment does not know (the oracle module of an
-        oracle-enabled banded pool is one) may constrain the trade in ways this
-        type does not model, so it is not priced either.
+        """Refuse anything but the current build, or a module the manifest lacks.
 
         Raises:
-            InvalidPoolError: either case.
+            InvalidPoolError: the deployment lists no current build, the action
+                binds another build, or it binds an unknown module.
         """
         deployment = vault.deployment()
         modules = vault.modules_for(tag)
         current = deployment.validators.get(_BANDED_CL_TITLE)
-        if current is None or bytes.fromhex(current) not in modules:
+        if current is None:
             msg = (
-                f"SundaeV4BandedCLPool: action {tag} does not bind the current "
-                "build of the banded CL module; a superseded build is not priced."
+                f"SundaeV4BandedCLPool: the {deployment.network} deployment lists "
+                f"no current build of the banded CL module ({_BANDED_CL_TITLE}); "
+                "it is not priced."
+            )
+            raise InvalidPoolError(msg)
+        if bytes.fromhex(current) not in modules:
+            bound = [
+                m.hex() for m in modules if deployment.module_kind(m) == "banded_cl"
+            ]
+            msg = (
+                f"SundaeV4BandedCLPool: action {tag} binds "
+                f"{', '.join(bound) or 'no banded CL module'}, not the current "
+                f"build {current}; it is not priced."
             )
             raise InvalidPoolError(msg)
         unknown = [m.hex() for m in modules if deployment.module_kind(m) is None]
@@ -4016,24 +3960,17 @@ class SundaeV4BandedCLPool(_SundaeV4TwoAssetPool, AbstractMultiAssetPoolState):
         return (self.reserves.root[self.asset_a], self.reserves.root[self.asset_b])
 
     def _cached(self) -> dict[Any, Any]:
-        """Per-state memos (witnesses, drains), keyed on the reserves themselves.
-
-        A move made directly on ``reserves`` or through :meth:`apply_swap` starts
-        a fresh memo, so a stale value is never served.
-        """
+        """Per-state memos, keyed on the reserves."""
         key = self._ab()
         if self._memo is None or self._memo[0] != key:
             self._memo = (key, {})
         return self._memo[1]
 
     def witness(self, a_is_input: bool | None = None) -> Witness | None:
-        """The band proof's solution for the current reserves, or ``None``.
+        """The witness of the current reserves, or ``None`` if unpriceable.
 
-        The ladder counter, the active band and the band's own holdings. ``None``
-        means no band admits the reserves: the pool is unpriceable and quotes
-        zero. A state exactly on a band edge is a witness in both neighbouring
-        bands; ``a_is_input`` picks the one a trade in that direction enters (see
-        :func:`~.sundae_v4_banded_cl_math.directed_witness`).
+        With ``a_is_input``, the witness a trade in that direction starts from
+        (:func:`~.sundae_v4_banded_cl_math.directed_witness`).
         """
         cached = self._cached()
         if a_is_input not in cached:
@@ -4050,7 +3987,7 @@ class SundaeV4BandedCLPool(_SundaeV4TwoAssetPool, AbstractMultiAssetPoolState):
 
     @property
     def active_band(self) -> int | None:
-        """The index of the band holding the current price (``None`` if unpriceable)."""
+        """The index of the active band (``None`` if unpriceable)."""
         found = self.witness()
         return None if found is None else found.band
 
@@ -4064,14 +4001,24 @@ class SundaeV4BandedCLPool(_SundaeV4TwoAssetPool, AbstractMultiAssetPoolState):
         msg = f"Unit {unit_in} is not a reserve of this pool."
         raise ValueError(msg)
 
-    def quote(self, unit_in: str, amount: int) -> BandedQuote:
-        """The exact quote for ``amount`` of ``unit_in``, band crossings included.
+    def _drain(self, a_is_input: bool) -> BandedQuote:
+        """The ledger-max quote in this direction, memoised per state."""
+        cached = self._cached()
+        key = ("drain", a_is_input)
+        if key not in cached:
+            cached[key] = banded_quote(
+                self.ladder,
+                *self._ab(),
+                _LEDGER_MAX,
+                a_is_input,
+            )
+        return cached[key]
 
-        ``amount_out`` is what the pool pays for the part of the offer one scoop
-        can fill, ``spent``; ``spent`` is below ``amount`` when the ladder cannot
-        absorb the whole offer (see
-        :func:`~.sundae_v4_banded_cl_math.banded_quote`), and :meth:`get_amount_out`
-        then quotes zero. Zero output for no offer.
+    def quote(self, unit_in: str, amount: int) -> BandedQuote:
+        """The quote for ``amount`` of ``unit_in``.
+
+        ``spent`` is the largest part of ``amount`` that fills
+        (:func:`~.sundae_v4_banded_cl_math.banded_quote`).
 
         Raises:
             ValueError: ``unit_in`` is not a reserve of this pool.
@@ -4080,31 +4027,15 @@ class SundaeV4BandedCLPool(_SundaeV4TwoAssetPool, AbstractMultiAssetPoolState):
         a, b = self._ab()
         if amount <= 0:
             return BandedQuote(amount_out=0, spent=0, bands=(), reserves_after=(a, b))
-        start = self.witness(a_is_input)
-        cached = self._cached()
-        key = ("drain", a_is_input)
-        quote = banded_quote(
-            self.ladder,
-            a,
-            b,
-            amount,
-            a_is_input,
-            start,
-            cached.get(key),
-        )
+        drain = self._drain(a_is_input)
         if amount >= _LEDGER_MAX:
-            # The ledger-max quote (:meth:`max_output`'s) walks every band in this
-            # direction; later quotes from this state reuse its band crossings.
-            cached.setdefault(key, quote)
-        return quote
+            return drain
+        return banded_quote(self.ladder, a, b, amount, a_is_input, drain=drain)
 
     def price(self, unit_in: str, unit_out: str) -> tuple[int, int]:
-        """The active band's fee-exclusive marginal rate as weights ``(p_in, p_out)``.
+        """The active band's fee-exclusive marginal rate as ``(p_in, p_out)``.
 
-        Out per in at the margin is ``p_in / p_out``: a CL band's virtual-reserve
-        ratio, a constant-sum bin's fixed price. On a band edge it is the margin of
-        the band a trade from ``unit_in`` enters. An unpriceable pool reports
-        ``(0, 1)``.
+        An unpriceable pool reports ``(0, 1)``.
 
         Raises:
             ValueError: ``unit_in`` or ``unit_out`` is not a reserve of this pool,
@@ -4120,15 +4051,11 @@ class SundaeV4BandedCLPool(_SundaeV4TwoAssetPool, AbstractMultiAssetPoolState):
         return marginal_price(found, self.ladder.bands[found.band], a_is_input)
 
     def _takes(self, unit_in: str, out_unit: str, amount: int) -> int:
-        """The ladder's output for the part of ``amount`` it absorbs (:meth:`quote`)."""
+        """The output of the largest part of ``amount`` that fills."""
         return self.quote(unit_in, amount).amount_out
 
     def _fills(self, unit_in: str, out_unit: str, amount: int) -> int:
-        """The output for the whole offer, or zero when the ladder cannot absorb it.
-
-        As :class:`SundaeV4ConstantSumPool` does, an offer one scoop cannot fill
-        in full quotes zero rather than a partial fill.
-        """
+        """The output for the whole offer, or zero when it does not fill."""
         quote = self.quote(unit_in, amount)
         return quote.amount_out if quote.spent == amount else 0
 
@@ -4143,9 +4070,6 @@ class SundaeV4BandedCLPool(_SundaeV4TwoAssetPool, AbstractMultiAssetPoolState):
     def max_output(self, out_unit: str) -> int:
         """The smallest undeliverable output of ``out_unit``, memoised per state.
 
-        One past what the largest offer the ladder absorbs in full buys: the
-        output of the ledger-max offer, which the ladder absorbs up to its end.
-
         Raises:
             ValueError: ``out_unit`` is not a reserve of this pool.
         """
@@ -4156,13 +4080,7 @@ class SundaeV4BandedCLPool(_SundaeV4TwoAssetPool, AbstractMultiAssetPoolState):
         return cached[key]
 
     def fillable_input(self, unit_in: str, amount: int) -> int:
-        """The largest offer of at most ``amount`` that fills: ``0`` when none does.
-
-        The largest ``x <= min(amount, cap_in)`` that :meth:`get_amount_out`
-        quotes a non-zero output for, where ``cap_in`` is the most the ladder
-        absorbs: the ledger-max quote's ``spent``, memoised per state with the
-        quote. The offers that fill are not an interval (see
-        :func:`~.sundae_v4_banded_cl_math.fillable_input`).
+        """The largest offer of at most ``amount`` that fills, ``0`` if none.
 
         Raises:
             ValueError: ``unit_in`` is not a reserve of this pool.
@@ -4170,14 +4088,12 @@ class SundaeV4BandedCLPool(_SundaeV4TwoAssetPool, AbstractMultiAssetPoolState):
         a_is_input = self._a_is_input(unit_in)
         if amount <= 0:
             return 0
-        drain = self.quote(unit_in, _LEDGER_MAX)
         return fillable_input(
             self.ladder,
             *self._ab(),
             a_is_input,
             amount,
-            self.witness(a_is_input),
-            drain,
+            drain=self._drain(a_is_input),
         )
 
     def get_amount_in(
@@ -4186,12 +4102,7 @@ class SundaeV4BandedCLPool(_SundaeV4TwoAssetPool, AbstractMultiAssetPoolState):
         in_unit: str,
         precise: bool = True,
     ) -> tuple[Assets, float]:
-        """An ``in_unit`` offer that reaches ``asset`` and the ladder absorbs in full.
-
-        Draining the ladder's last band can leave the end bounded only at some
-        inputs, so the search may land on an offer the ladder does not absorb in
-        full; the part it absorbs pays the same output and is returned instead.
-        Outside such a drain the offer is the least that reaches ``asset``.
+        """The least ``in_unit`` offer that fills and reaches ``asset``.
 
         Raises:
             ValueError: ``asset`` is not exactly one reserve, ``in_unit`` is not the
@@ -4208,7 +4119,7 @@ class SundaeV4BandedCLPool(_SundaeV4TwoAssetPool, AbstractMultiAssetPoolState):
         )
 
     def _measure(self) -> int:
-        """The LP supply: the proportional check scales a banded pool's reserves."""
+        """The LP supply."""
         return self.total_lp
 
 

@@ -1,4 +1,4 @@
-"""Seeded random banded CL ladders and states, for the oracle tests.
+"""Seeded random banded CL ladders and states.
 
 Ladders have 1 to 9 bands mixing CL arcs and constant-sum bins, uneven weights (1
 to 199), asymmetric and zero fees, and edges from wide to very narrow; states sit
@@ -64,20 +64,6 @@ def rand_state(rng: random.Random, ladder: Ladder) -> tuple[int, int] | None:
     if lo > state.b_sat:
         return None
     return (ra + state.ca, lo + state.cb)
-
-
-def oracle_bands(shape: dict) -> list[dict]:
-    """A shape's bands in the oracle's plain-dict form."""
-    return [
-        {"start": s, "weight": w, "curve": c, "fee_buy": fb, "fee_sell": fs}
-        for s, w, c, fb, fs in zip(
-            shape["starts"],
-            shape["weights"],
-            shape["curves"],
-            shape["fees_buy"],
-            shape["fees_sell"],
-        )
-    ]
 
 
 def random_cases(seed: int, count: int) -> list[tuple[dict, Ladder, tuple[int, int]]]:
