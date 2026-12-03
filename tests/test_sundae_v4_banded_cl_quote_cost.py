@@ -11,6 +11,8 @@
   moving the reserves away and back reads the earlier state's memos again. Every
   read equals a fresh pool's and a memo-less pool's, the memo stays bounded, and
   clones sharing it read correctly from several threads.
+* ``banded_quote`` given a ledger-max ``drain`` that carries its plan skips the
+  start state's witness search and equals ``banded_quote`` without one.
 """
 
 from __future__ import annotations
@@ -535,3 +537,84 @@ def test_a_pool_with_memos_deep_copies() -> None:
     before = _reads(pool, [1, 10**6])
     for twin in (copy.deepcopy(pool), pool.model_copy(deep=True)):
         assert _reads(twin, [1, 10**6]) == before
+
+
+# -- banded_quote with a ledger-max drain ----------------------------------------
+
+
+def _drain_cases() -> list[tuple[math.Ladder, int, int]]:
+    cases = [(ladder, a, b) for _, ladder, (a, b) in random_cases(20261204, 40)]
+    cases += [(ladder, a, b) for ladder, (a, b) in edge_cases(20261209, 20)]
+    for scoop in SCOOPS:
+        pool = _scoop_pool(scoop)
+        cases.append((pool.ladder, *pool._ab()))
+    return cases
+
+
+def test_a_drain_carried_quote_equals_a_fresh_quote() -> None:
+    rng = random.Random(3)
+    for ladder, a, b in _drain_cases():
+        for a_is_input in (True, False):
+            drain = math.banded_quote(ladder, a, b, LEDGER_MAX, a_is_input)
+            ends = list(accumulate(step.amount_in for step in drain.steps))
+            xs = {1, 2, max(1, drain.spent), drain.spent + 1, LEDGER_MAX}
+            xs.update(end + d for end in ends for d in (-1, 0, 1) if end + d >= 1)
+            xs.update(rng.randint(1, max(1, 2 * drain.spent)) for _ in range(4))
+            for x in sorted(xs):
+                assert math.banded_quote(
+                    ladder,
+                    a,
+                    b,
+                    x,
+                    a_is_input,
+                    drain=drain,
+                ) == math.banded_quote(ladder, a, b, x, a_is_input)
+
+
+def test_an_unpriceable_drain_still_quotes_zero() -> None:
+    """An unpriceable state's ledger-max quote carries no plan, so a quote given
+    it still finds no witness and quotes zero."""
+    for _, ladder, _ in random_cases(seed=20261210, count=10):
+        for a_is_input in (True, False):
+            drain = math.banded_quote(ladder, 0, 0, LEDGER_MAX, a_is_input)
+            assert drain._drain is None
+            for x in (1, 10**6):
+                quote = math.banded_quote(ladder, 0, 0, x, a_is_input, drain=drain)
+                assert quote == math.banded_quote(ladder, 0, 0, x, a_is_input)
+                assert (quote.amount_out, quote.spent) == (0, 0)
+
+
+def test_a_drain_carrying_its_plan_skips_the_start_witness_search(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Given a drain that carries its plan, the largest offer that fills, when it
+    resumes that plan past its first step, never searches for the start state's
+    witness; without the drain, the quote does."""
+    searched: list[tuple[int, int]] = []
+    real = math.find_witness
+
+    def _recorded(ladder: math.Ladder, a: int, b: int) -> math.Witness | None:
+        searched.append((a, b))
+        return real(ladder, a, b)
+
+    checked = 0
+    for ladder, a, b in _drain_cases():
+        for a_is_input in (True, False):
+            drain = math.banded_quote(ladder, a, b, LEDGER_MAX, a_is_input)
+            plan = drain._drain
+            x = drain.spent
+            if plan is None or len(plan.steps) < 2 or x <= plan.steps[0].amount_in:
+                continue
+            monkeypatch.setattr(math, "find_witness", _recorded)
+            searched.clear()
+            carried = math.banded_quote(ladder, a, b, x, a_is_input, drain=drain)
+            skipped = (a, b) not in searched
+            searched.clear()
+            fresh = math.banded_quote(ladder, a, b, x, a_is_input)
+            monkeypatch.setattr(math, "find_witness", real)
+            assert skipped
+            assert (a, b) in searched
+            assert carried == fresh
+            assert carried.spent == x
+            checked += 1
+    assert checked > 20
