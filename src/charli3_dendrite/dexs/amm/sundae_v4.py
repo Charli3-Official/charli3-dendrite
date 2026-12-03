@@ -70,7 +70,9 @@ import importlib.resources
 import json
 import logging
 import re
+import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from enum import IntEnum
 from typing import TYPE_CHECKING
@@ -3472,6 +3474,14 @@ class SundaeV4ConstantSumPool(_SundaeV4BoundPool, AbstractMultiAssetPoolState):
 _TWO_ASSETS = 2
 _LEDGER_MAX = 2**64 - 1
 _MAX_RATIONAL = 2**64
+# How many reserve states a banded pool keeps its per-state memos for.
+_MEMO_STATES = 64
+# Serializes the per-state memos' LRU updates, which shallow pool copies share
+# across threads. Module-level, so a pool's memo stays deep-copyable; one lock
+# serves every banded pool, and it is held only for a lookup and an eviction.
+_MEMO_LOCK = threading.Lock()
+# A ladder and its per-state memos, by reserves, least recently read first.
+_StateMemos = tuple[Ladder, OrderedDict[tuple[int, int], dict[Any, Any]]]
 
 
 class _SundaeV4TwoAssetPool(_SundaeV4BoundPool):
@@ -3866,7 +3876,7 @@ class SundaeV4BandedCLPool(_SundaeV4TwoAssetPool, AbstractMultiAssetPoolState):
     total_lp: int
     ladder: Ladder
 
-    _memo: tuple[tuple[int, int], dict[Any, Any]] | None = PrivateAttr(default=None)
+    _memo: _StateMemos | None = PrivateAttr(default=None)
 
     @classmethod
     def from_vault(
@@ -3971,11 +3981,29 @@ class SundaeV4BandedCLPool(_SundaeV4TwoAssetPool, AbstractMultiAssetPoolState):
         return (self.reserves.root[self.asset_a], self.reserves.root[self.asset_b])
 
     def _cached(self) -> dict[Any, Any]:
-        """Per-state memos, keyed on the reserves."""
+        """Per-state memos, keyed on the reserves.
+
+        The memos of the last :data:`_MEMO_STATES` states read are kept, so moving
+        the reserves away and back reads the earlier state's memos again. Each
+        memo is a function of the ladder and the reserves alone. Shallow copies of
+        the pool share the memos, from any thread, so each lookup and eviction
+        runs under :data:`_MEMO_LOCK`; two threads filling one entry at once
+        compute the same value.
+        """
         key = self._ab()
-        if self._memo is None or self._memo[0] != key:
-            self._memo = (key, {})
-        return self._memo[1]
+        memo_of = self._memo
+        if memo_of is None or memo_of[0] is not self.ladder:
+            memo_of = self._memo = (self.ladder, OrderedDict())
+        states = memo_of[1]
+        with _MEMO_LOCK:
+            memo = states.get(key)
+            if memo is None:
+                memo = states[key] = {}
+                if len(states) > _MEMO_STATES:
+                    states.popitem(last=False)
+            else:
+                states.move_to_end(key)
+        return memo
 
     def witness(self, a_is_input: bool | None = None) -> Witness | None:
         """The witness of the current reserves, or ``None`` if unpriceable.

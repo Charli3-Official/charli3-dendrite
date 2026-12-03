@@ -97,6 +97,11 @@ quote can fall by up to the spread between starts as the offer grows, both at
 dust offers and just past each band crossing, so `get_amount_in` reaches the
 output but may exceed the least such offer by a few units.
 
+A pool memoises what it derives from a reserve state (the witnesses, the
+ledger-max quote in each direction, `max_output`) for the last 64 states it has
+read, so quoting several offers on one state, or moving the reserves away and
+back, does not repeat that work. Shallow copies of a pool share these memos.
+
 The ladder is not in the datum; `module_state` holds only its hash, and it is
 recovered from the module's `Create` / `Operate` redeemers. Only the current
 build of the module is priced: a vault bound to any other build fails with
