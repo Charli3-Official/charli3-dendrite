@@ -113,6 +113,7 @@ from charli3_dendrite.dexs.amm.multi_asset import AbstractMultiAssetPoolState
 from charli3_dendrite.dexs.amm.sundae_v4_banded_cl_math import BandedQuote
 from charli3_dendrite.dexs.amm.sundae_v4_banded_cl_math import Ladder
 from charli3_dendrite.dexs.amm.sundae_v4_banded_cl_math import Witness
+from charli3_dendrite.dexs.amm.sundae_v4_banded_cl_math import band_output
 from charli3_dendrite.dexs.amm.sundae_v4_banded_cl_math import banded_quote
 from charli3_dendrite.dexs.amm.sundae_v4_banded_cl_math import directed_witness
 from charli3_dendrite.dexs.amm.sundae_v4_banded_cl_math import fillable_input
@@ -3599,16 +3600,8 @@ class _SundaeV4TwoAssetPool(_SundaeV4BoundPool):
         (unit_in,) = (unit for unit in units if unit != out_unit)
         return self._takes(unit_in, out_unit, _LEDGER_MAX) + 1
 
-    def get_amount_in(
-        self,
-        asset: Assets,
-        in_unit: str,
-        precise: bool = True,
-    ) -> tuple[Assets, float]:
-        """The minimum ``in_unit`` whose exact output reaches the one-asset ``asset``.
-
-        The output never decreases as the offer grows, so the minimum is found by
-        stepping up from the marginal-rate estimate and bisecting.
+    def _desired_output(self, asset: Assets, in_unit: str) -> tuple[str, int]:
+        """The ``(out_unit, quantity)`` a :meth:`get_amount_in` call asks for.
 
         Raises:
             ValueError: ``asset`` is not exactly one reserve, ``in_unit`` is not the
@@ -3630,6 +3623,26 @@ class _SundaeV4TwoAssetPool(_SundaeV4BoundPool):
                 f"of {out_unit}."
             )
             raise InvalidPoolError(msg)
+        return out_unit, desired
+
+    def get_amount_in(
+        self,
+        asset: Assets,
+        in_unit: str,
+        precise: bool = True,
+    ) -> tuple[Assets, float]:
+        """The minimum ``in_unit`` whose exact output reaches the one-asset ``asset``.
+
+        The output never decreases as the offer grows, so the minimum is found by
+        stepping up from the marginal-rate estimate and bisecting.
+
+        Raises:
+            ValueError: ``asset`` is not exactly one reserve, ``in_unit`` is not the
+                other reserve, or the amount is not positive.
+            InvalidPoolError: no ledger quantity of ``in_unit`` reaches the output
+                (it is at or past :meth:`max_output`).
+        """
+        out_unit, desired = self._desired_output(asset, in_unit)
         p_in, p_out = self.price(in_unit, out_unit)
         fee_num, fee_den = self._swap_fee(in_unit)
         guess = -(-(desired * p_out * fee_den) // (p_in * (fee_den - fee_num)))
@@ -4172,10 +4185,41 @@ class SundaeV4BandedCLPool(_SundaeV4TwoAssetPool, AbstractMultiAssetPoolState):
     ) -> tuple[Assets, float]:
         """The least ``in_unit`` offer that fills and reaches ``asset``.
 
+        Off a band edge the answer is read from the ledger-max quote's steps and
+        certified (:meth:`_least_from_drain`); on a band edge, or when the read is
+        not certified, :meth:`_searched_amount_in` searches for it. Both return
+        the same offer and impact.
+
         On a band edge (:attr:`edge_state`) the quote can fall by up to the
         spread between starts as the offer grows, both at dust offers and just
         past each band crossing, so the result reaches the output but may exceed
         the least such offer by a few units.
+
+        The result is exact whatever ``precise`` is.
+
+        Raises:
+            ValueError: ``asset`` is not exactly one reserve, ``in_unit`` is not the
+                other reserve, or the amount is not positive.
+            InvalidPoolError: no ledger quantity of ``in_unit`` reaches the output.
+        """
+        out_unit, desired = self._desired_output(asset, in_unit)
+        least = None if self.edge_state else self._least_from_drain(in_unit, desired)
+        if least is None:
+            return self._searched_amount_in(asset, in_unit, precise)
+        p_in, p_out = self.price(in_unit, out_unit)
+        return Assets(**{in_unit: least}), 1.0 - (desired * p_out) / (least * p_in)
+
+    def _searched_amount_in(
+        self,
+        asset: Assets,
+        in_unit: str,
+        precise: bool = True,
+    ) -> tuple[Assets, float]:
+        """:meth:`get_amount_in` by search.
+
+        The two-asset pools' galloping search from the marginal-rate estimate
+        finds an offer whose output reaches ``asset``; the result is the part of
+        it that fills.
 
         Raises:
             ValueError: ``asset`` is not exactly one reserve, ``in_unit`` is not the
@@ -4190,6 +4234,50 @@ class SundaeV4BandedCLPool(_SundaeV4TwoAssetPool, AbstractMultiAssetPoolState):
         return Assets(**{in_unit: spent}), 1.0 - (asset.quantity() * p_out) / (
             spent * p_in
         )
+
+    def _least_from_drain(self, in_unit: str, desired: int) -> int | None:
+        """The least offer of ``in_unit`` whose output reaches ``desired``, or ``None``.
+
+        It is read from the ledger-max quote's steps, and is ``None`` when that
+        read is not certified.
+
+        The candidate is the inputs of the steps before the first step whose
+        cumulative output reaches ``desired``, plus the least part of that step's
+        own input whose in-band output, with theirs, reaches ``desired``. Within
+        one fill a quote follows the ledger-max quote's plan, so the candidate is
+        usually exact; it is certified only when its quote fills it in full and
+        reaches ``desired``, and the output of one unit less falls short.
+
+        Off a band edge the output never decreases as the offer grows
+        (:meth:`_takes`), so a certified candidate is the least offer that
+        reaches ``desired``. That is the offer :meth:`_searched_amount_in`
+        returns: its search finds that least offer, and the least offer fills in
+        full. A wrong candidate fails the certificate and the caller searches.
+        """
+        a_is_input = self._a_is_input(in_unit)
+        out_unit = self.asset_b if a_is_input else self.asset_a
+        c_lo = o_lo = 0
+        for step in self._drain(a_is_input).steps:
+            if o_lo + step.amount_out >= desired:
+                band = self.ladder.bands[step.witness.band]
+                lo, hi = 1, step.amount_in
+                while lo < hi:
+                    mid = (lo + hi) // 2
+                    out = band_output(step.witness, band, a_is_input, mid)
+                    if o_lo + out >= desired:
+                        hi = mid
+                    else:
+                        lo = mid + 1
+                least = c_lo + lo
+                quote = self.quote(in_unit, least)
+                if quote.spent != least or quote.amount_out < desired:
+                    return None
+                if least > 1 and self._takes(in_unit, out_unit, least - 1) >= desired:
+                    return None
+                return least
+            c_lo += step.amount_in
+            o_lo += step.amount_out
+        return None
 
     def _measure(self) -> int:
         """The LP supply."""
