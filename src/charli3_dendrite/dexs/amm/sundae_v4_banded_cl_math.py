@@ -711,10 +711,18 @@ def banded_quote(
 
     The part that fills is decided from :func:`find_witness`'s start; on a band
     edge its output is the least that any start which fills it pays.
-    ``drain`` is a ledger-max quote from the same state and direction, derived
-    when ``None``.
+
+    ``drain`` is the ledger-max quote of the same ``ladder``, reserves and
+    direction (``banded_quote(ladder, a, b, 2**64 - 1, a_is_input)``), derived
+    when ``None``. The quote is read off its plan, and a ``drain`` that carries a
+    plan also stands in for :func:`find_witness`: only a priceable state's
+    ledger-max quote carries one. A ``drain`` of another state or direction
+    gives a wrong quote.
     """
-    if dx <= 0 or find_witness(ladder, a, b) is None:
+    # A ledger-max quote that carries its plan was priced from a witness of this
+    # state, so the state has one.
+    priced = drain is not None and drain._drain is not None
+    if dx <= 0 or (not priced and find_witness(ladder, a, b) is None):
         return BandedQuote(amount_out=0, spent=0, bands=(), reserves_after=(a, b))
     if dx >= _LEDGER_MAX:
         raw = _plan(ladder, a, b, dx, a_is_input)
