@@ -36,6 +36,9 @@ _SLACK = 4
 _COUNTER_CEILING = 1 << 80
 _LEDGER_MAX = (1 << 64) - 1
 _DESCENT = 64
+_PREFIX_MEMO = 4096
+_PAIR = 2
+_MISSING = object()
 
 Edge = tuple[int, int]
 """A sqrt-price edge ``p / q`` as ``(p, q)``."""
@@ -189,8 +192,27 @@ class Ladder:
         """The band count."""
         return len(self.bands)
 
+    def __getstate__(self) -> dict[str, object]:
+        """The fields, without the walk cache: copies and pickles start cold."""
+        return {key: v for key, v in self.__dict__.items() if key != "_walk"}
+
     def at(self, counter: int, k: int) -> BandState:
         """Band ``k``'s state at ``counter``."""
+        rows = _walk(self).rows
+        if rows is None or not int is type(counter) is type(k):
+            return self._at(counter, k)
+        nia, nib, weight, _, _, _, _, _, _, _, _, d, den_a, den_b = rows[k]
+        shared = weight * counter * d
+        return BandState(
+            k=k,
+            ca=-((nia * counter) >> 64),
+            cb=-((nib * counter) >> 64),
+            liquidity=weight * counter // self.weight_total,
+            a_sat=-(-shared // den_a),
+            b_sat=-(-shared // den_b),
+        )
+
+    def _at(self, counter: int, k: int) -> BandState:
         band = self.bands[k]
         (p0, q0), (p1, q1) = band.lo, band.hi
         shared = band.weight * counter * band.d
@@ -203,6 +225,126 @@ class Ladder:
             a_sat=-(-shared // (w_total * p0 * p1)),
             b_sat=-(-shared // (w_total * q0 * q1)),
         )
+
+
+_Row = tuple[int, int, int, bool, int, int, int, int, int, int, int, int, int, int]
+"""A band's walk constants.
+
+``(-index_a, -index_b, weight, is_cl, p0, q0, p1, q1, p1*q0, p0*p1, q0*q1, d,
+W*p0*p1, W*q0*q1)``.
+"""
+
+
+class _Walk:
+    """A ladder's per-band constants for the counter walk, and its memos.
+
+    ``rows`` is ``None`` unless the ladder is plain data (see :func:`_rows`); any
+    other ladder walks the generic path. The fast paths also require every
+    numeric argument to be exactly ``int`` (``int is type(x)``, so no ``bool`` or
+    other subclass) and fall back to the generic path otherwise. ``prefix``
+    memoises :func:`_prefix_end` by its arguments. The walk is not part of the
+    ladder's pickled or copied state.
+    """
+
+    __slots__ = ("candidates", "prefix", "rows")
+
+    def __init__(self, ladder: Ladder) -> None:
+        self.rows = _rows(ladder)
+        self.prefix: dict[tuple[int, int, int, int, int | None], int | None] = {}
+        self.candidates: tuple[bool, list[tuple[int, int]]] | None = None
+
+
+def _int_pair(value: object) -> bool:
+    """Whether ``value`` is a tuple of exactly two exact ``int``."""
+    return (
+        tuple is type(value)
+        and len(value) == _PAIR
+        and int is type(value[0])
+        and int is type(value[1])
+    )
+
+
+def _rows(ladder: Ladder) -> tuple[_Row, ...] | None:
+    """The walk constants of a plain ladder, else ``None``.
+
+    Plain: ``bands`` and ``index`` are tuples of equal length, every band is a
+    :class:`Band`, every index entry and edge is a pair, every value is exactly
+    ``int``, and the edges and weight total are positive.
+    """
+    bands, index, w_total = ladder.bands, ladder.index, ladder.weight_total
+    if not (tuple is type(bands) is type(index) and int is type(w_total)):
+        return None
+    if w_total <= 0 or len(bands) != len(index):
+        return None
+    rows = []
+    for band, entry in zip(bands, index):
+        if Band is not type(band) or not (
+            _int_pair(entry) and _int_pair(band.lo) and _int_pair(band.hi)
+        ):
+            return None
+        (ia, ib), (p0, q0), (p1, q1) = entry, band.lo, band.hi
+        weight, curve = band.weight, band.curve
+        if not int is type(weight) is type(curve) or min(p0, q0, p1, q1) <= 0:
+            return None
+        rows.append(
+            (
+                -ia,
+                -ib,
+                weight,
+                curve == CURVE_CL,
+                p0,
+                q0,
+                p1,
+                q1,
+                p1 * q0,
+                p0 * p1,
+                q0 * q1,
+                band.d,
+                w_total * p0 * p1,
+                w_total * q0 * q1,
+            ),
+        )
+    return tuple(rows)
+
+
+def _walk(ladder: Ladder) -> _Walk:
+    """The ladder's :class:`_Walk`, built on first use."""
+    walk = ladder.__dict__.get("_walk")
+    if walk is None:
+        walk = _Walk(ladder)
+        object.__setattr__(ladder, "_walk", walk)
+    return walk
+
+
+def _holds(row: _Row, w_total: int, a: int, b: int) -> Callable[[int], bool]:
+    """:func:`achievable` for one band and reserves, as a function of the counter."""
+    nia, nib, weight, is_cl, p0, q0, p1, q1, p1q0, p0p1, q0q1, d, _, _ = row
+    if is_cl:
+
+        def cl(counter: int) -> bool:
+            if counter < w_total:
+                return False
+            ra = a + ((nia * counter) >> 64)
+            rb = b + ((nib * counter) >> 64)
+            if ra < 0 or rb < 0:
+                return False
+            liquidity = weight * counter // w_total
+            return (ra * p1 + liquidity * q1) * (rb * q0 + liquidity * p0) >= (
+                liquidity * liquidity * p1q0
+            )
+
+        return cl
+
+    def constant_sum(counter: int) -> bool:
+        if counter < w_total:
+            return False
+        ra = a + ((nia * counter) >> 64)
+        rb = b + ((nib * counter) >> 64)
+        if ra < 0 or rb < 0:
+            return False
+        return ra * p0p1 + rb * q0q1 >= (weight * counter // w_total) * d
+
+    return constant_sum
 
 
 def curve_g(band: Band, ra: int, rb: int, liquidity: int) -> int:
@@ -219,6 +361,9 @@ def achievable(ladder: Ladder, a: int, b: int, counter: int, k: int) -> bool:
     """P1, P2, P3 and P6 of the band proof."""
     if counter < ladder.weight_total:
         return False
+    rows = _walk(ladder).rows
+    if rows is not None and int is type(a) is type(b) is type(counter) is type(k):
+        return _holds(rows[k], ladder.weight_total, a, b)(counter)
     state = ladder.at(counter, k)
     ra, rb = a - state.ca, b - state.cb
     if ra < 0 or rb < 0:
@@ -230,6 +375,23 @@ def is_witness(ladder: Ladder, a: int, b: int, counter: int, k: int) -> bool:
     """The full band proof P1-P7 for ``(counter, k)``."""
     if not achievable(ladder, a, b, counter, k):
         return False
+    rows = _walk(ladder).rows
+    if rows is not None and int is type(a) is type(b) is type(counter) is type(k):
+        nia, nib, weight, _, _, _, _, _, _, _, _, d, den_a, den_b = rows[k]
+        ra, rb = a + ((nia * counter) >> 64), b + ((nib * counter) >> 64)
+        shared = weight * counter * d
+        if ra > -(-shared // den_a) or rb > -(-shared // den_b):
+            return False
+        up = counter + 1
+        return (
+            curve_g(
+                ladder.bands[k],
+                a + ((nia * up) >> 64),
+                b + ((nib * up) >> 64),
+                weight * up // ladder.weight_total,
+            )
+            < 0
+        )
     state = ladder.at(counter, k)
     if a - state.ca > state.a_sat or b - state.cb > state.b_sat:
         return False
@@ -247,28 +409,60 @@ def _prefix_end(
 ) -> int | None:
     """The largest counter at which band ``k`` is achievable, or ``None``.
 
-    The search stops at ``ceiling``; ``None`` searches without one.
+    The search stops at ``ceiling``; ``None`` searches without one. Results are
+    memoised per ladder by the arguments.
     """
+    walk = _walk(ladder)
     w_total = ladder.weight_total
+    if (
+        walk.rows is None
+        or not int is type(a) is type(b) is type(k) is type(start)
+        or not (ceiling is None or int is type(ceiling))
+    ):
+        return _prefix_search(
+            lambda counter: achievable(ladder, a, b, counter, k),
+            w_total,
+            start,
+            ceiling,
+        )
+    key = (a, b, k, start, ceiling)
+    memo = walk.prefix
+    end = memo.get(key, _MISSING)
+    if end is _MISSING:
+        holds = _holds(walk.rows[k], w_total, a, b)
+        end = _prefix_search(holds, w_total, start, ceiling)
+        if len(memo) >= _PREFIX_MEMO:
+            memo.clear()
+        memo[key] = end
+    return end  # type: ignore[return-value]
+
+
+def _prefix_search(
+    holds: Callable[[int], bool],
+    w_total: int,
+    start: int,
+    ceiling: int | None,
+) -> int | None:
+    """:func:`_prefix_end`'s gallop and bisection over ``holds``."""
     step = 1
-    if achievable(ladder, a, b, start, k):
+    if holds(start):
         lo = start
         hi = lo + step
-        while (ceiling is None or hi < ceiling) and achievable(ladder, a, b, hi, k):
+        while (ceiling is None or hi < ceiling) and holds(hi):
             lo, step = hi, step * 2
             hi = lo + step
     else:
         hi = start
         while True:
             lo = max(hi - step, w_total)
-            if achievable(ladder, a, b, lo, k):
+            if holds(lo):
                 break
             if lo == w_total:
                 return None
             hi, step = lo, step * 2
     while lo + 1 < hi:
         mid = (lo + hi) // 2
-        if achievable(ladder, a, b, mid, k):
+        if holds(mid):
             lo = mid
         else:
             hi = mid
@@ -316,10 +510,20 @@ def _first_true(n: int, holds: Callable[[int], bool]) -> int:
 def _candidate_bands(ladder: Ladder, a: int, b: int) -> range | None:
     """The bands whose counter bounds from P2-P5 overlap, or ``None``."""
     index, n = ladder.index, ladder.n
-    for k in range(1, n):
-        if index[k][0] > index[k - 1][0] or index[k][1] < index[k - 1][1]:
+    walk = _walk(ladder)
+    if walk.rows is not None and walk.candidates is not None:
+        monotone, sat = walk.candidates
+        if not monotone:
             return None
-    sat = [_coefficients(band, ladder.weight_total) for band in ladder.bands]
+    else:
+        for k in range(1, n):
+            if index[k][0] > index[k - 1][0] or index[k][1] < index[k - 1][1]:
+                if walk.rows is not None:
+                    walk.candidates = (False, [])
+                return None
+        sat = [_coefficients(band, ladder.weight_total) for band in ladder.bands]
+        if walk.rows is not None:
+            walk.candidates = (True, sat)
     a_slack, b_slack = a - _SLACK, b - _SLACK
 
     def a_under_b(k: int) -> bool:
