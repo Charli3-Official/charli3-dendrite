@@ -26,6 +26,7 @@ from charli3_dendrite.dexs.amm.dano import PROTOCOL_CONFIG_OUT_REF_MAINNET
 from charli3_dendrite.dexs.amm.dano import DanoCLMMState
 from charli3_dendrite.dexs.amm.dano import DanoSwapRedeemer
 from charli3_dendrite.dexs.amm.dano import _find_protocol_config
+from charli3_dendrite.dexs.core.errors import InvalidPoolError
 from pycardano import Address
 from pycardano import MultiAsset
 from pycardano import PlutusData
@@ -294,6 +295,8 @@ class _SwapBackend:
 def _swap(
     monkeypatch: pytest.MonkeyPatch,
     *reference_inputs: UTxO | TransactionInput,
+    amount_in: int = 1_000_000,
+    y_in: bool = False,
 ) -> tuple[DanoCLMMState, _RecordingBuilder, TransactionOutput, PlutusData]:
     _use_backend(monkeypatch, _SwapBackend())
     monkeypatch.setattr(
@@ -308,8 +311,8 @@ def _swap(
     d = pool._datum
     out, datum = pool.swap_utxo(
         address_source=Address.decode(PROTOCOL_CONFIG_ADDRESS_MAINNET),
-        in_assets=Assets(root={d.unit_x: 1_000_000}),
-        out_assets=Assets(root={d.unit_y: 1}),
+        in_assets=Assets(root={(d.unit_y if y_in else d.unit_x): amount_in}),
+        out_assets=Assets(root={(d.unit_x if y_in else d.unit_y): 1}),
         tx_builder=tb,
     )
     return pool, tb, out, datum
@@ -343,3 +346,38 @@ def test_swap_utxo_without_the_config_names_the_nft(
             monkeypatch,
             _config_utxo(PROTOCOL_CONFIG_OUT_REF_MAINNET[0], with_nft=False),
         )
+
+
+@pytest.mark.parametrize("y_in", [False, True])
+def test_swap_utxo_refuses_an_input_below_the_minimum(
+    monkeypatch: pytest.MonkeyPatch,
+    y_in: bool,
+) -> None:
+    """An input below the side's minimum change is refused before any build."""
+    pool = _pool()
+    d = pool._datum
+    minimum = d.min_y_change if y_in else d.min_x_change
+    moved = _config_utxo(MOVED_TX, with_nft=True)
+
+    with pytest.raises(InvalidPoolError, match="minimum input"):
+        _swap(monkeypatch, moved, amount_in=minimum - 1, y_in=y_in)
+
+
+@pytest.mark.parametrize("y_in", [False, True])
+def test_swap_utxo_builds_at_the_minimum(
+    monkeypatch: pytest.MonkeyPatch,
+    y_in: bool,
+) -> None:
+    """An input exactly at the side's minimum change builds."""
+    d = _pool()._datum
+    minimum = d.min_y_change if y_in else d.min_x_change
+    moved = _config_utxo(MOVED_TX, with_nft=True)
+
+    _pool_after, tb, _out, _datum = _swap(
+        monkeypatch,
+        moved,
+        amount_in=minimum,
+        y_in=y_in,
+    )
+
+    assert isinstance(tb.recorded_withdraw.data, DanoSwapRedeemer)

@@ -601,7 +601,7 @@ def test_a_drain_carrying_its_plan_skips_the_start_witness_search(
     for ladder, a, b in _drain_cases():
         for a_is_input in (True, False):
             drain = math.banded_quote(ladder, a, b, LEDGER_MAX, a_is_input)
-            plan = drain._drain
+            plan = None if drain._drain is None else drain._drain.raw.whole()
             x = drain.spent
             if plan is None or len(plan.steps) < 2 or x <= plan.steps[0].amount_in:
                 continue

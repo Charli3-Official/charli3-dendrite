@@ -110,6 +110,7 @@ from charli3_dendrite.dataclasses.models import OrderType
 from charli3_dendrite.dataclasses.models import PoolSelector
 from charli3_dendrite.dataclasses.models import RedeemerRecord
 from charli3_dendrite.dexs.amm.multi_asset import AbstractMultiAssetPoolState
+from charli3_dendrite.dexs.amm.sundae_v4_banded_cl_math import BandedDrain
 from charli3_dendrite.dexs.amm.sundae_v4_banded_cl_math import BandedQuote
 from charli3_dendrite.dexs.amm.sundae_v4_banded_cl_math import Ladder
 from charli3_dendrite.dexs.amm.sundae_v4_banded_cl_math import Witness
@@ -4077,8 +4078,23 @@ class SundaeV4BandedCLPool(_SundaeV4TwoAssetPool, AbstractMultiAssetPoolState):
         msg = f"Unit {unit_in} is not a reserve of this pool."
         raise ValueError(msg)
 
+    def _walk(self, a_is_input: bool) -> BandedDrain:
+        """The ledger-max drain in this direction, memoised per state.
+
+        Quotes and fills of smaller offers read it, walking its plan only as
+        far as they reach (:class:`~.sundae_v4_banded_cl_math.BandedDrain`).
+        """
+        cached = self._cached()
+        key = ("walk", a_is_input)
+        if key not in cached:
+            cached[key] = BandedDrain(self.ladder, *self._ab(), a_is_input)
+        return cached[key]
+
     def _drain(self, a_is_input: bool) -> BandedQuote:
-        """The ledger-max quote in this direction, memoised per state."""
+        """The ledger-max quote in this direction, memoised per state.
+
+        It is derived from :meth:`_walk`'s drain, continuing its walk.
+        """
         cached = self._cached()
         key = ("drain", a_is_input)
         if key not in cached:
@@ -4087,6 +4103,7 @@ class SundaeV4BandedCLPool(_SundaeV4TwoAssetPool, AbstractMultiAssetPoolState):
                 *self._ab(),
                 _LEDGER_MAX,
                 a_is_input,
+                drain=self._walk(a_is_input),
             )
         return cached[key]
 
@@ -4103,10 +4120,16 @@ class SundaeV4BandedCLPool(_SundaeV4TwoAssetPool, AbstractMultiAssetPoolState):
         a, b = self._ab()
         if amount <= 0:
             return BandedQuote(amount_out=0, spent=0, bands=(), reserves_after=(a, b))
-        drain = self._drain(a_is_input)
         if amount >= _LEDGER_MAX:
-            return drain
-        return banded_quote(self.ladder, a, b, amount, a_is_input, drain=drain)
+            return self._drain(a_is_input)
+        return banded_quote(
+            self.ladder,
+            a,
+            b,
+            amount,
+            a_is_input,
+            drain=self._walk(a_is_input),
+        )
 
     def price(self, unit_in: str, unit_out: str) -> tuple[int, int]:
         """The active band's fee-exclusive marginal rate as ``(p_in, p_out)``.
@@ -4174,7 +4197,7 @@ class SundaeV4BandedCLPool(_SundaeV4TwoAssetPool, AbstractMultiAssetPoolState):
             *self._ab(),
             a_is_input,
             amount,
-            drain=self._drain(a_is_input),
+            drain=self._walk(a_is_input),
         )
 
     def get_amount_in(

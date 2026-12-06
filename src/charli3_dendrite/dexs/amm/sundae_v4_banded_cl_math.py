@@ -21,6 +21,7 @@ least that any start which fills pays (:func:`tight_witnesses`,
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from dataclasses import field
@@ -242,16 +243,35 @@ class _Walk:
     other ladder walks the generic path. The fast paths also require every
     numeric argument to be exactly ``int`` (``int is type(x)``, so no ``bool`` or
     other subclass) and fall back to the generic path otherwise. ``prefix``
-    memoises :func:`_prefix_end` by its arguments. The walk is not part of the
-    ladder's pickled or copied state.
+    memoises :func:`_prefix_end`: by ``(a, b, k, ceiling)`` where its end does
+    not depend on the start, else by ``(a, b, k, start, ceiling)``.
+    ``prefix_ok`` is whether every band's achievable counters form a prefix
+    (:func:`_prefix_ok`). ``hint`` holds, per band, the last start-independent
+    end found, where the next such search in that band from ``W`` starts.
+    ``candidates`` holds the index's monotonicity and the band coefficients,
+    ``last`` the candidate bands of the last ``(a, b)`` asked, and ``prunable``
+    whether the ladder meets :func:`_candidate_bands`' premise. The walk is not
+    part of the ladder's pickled or copied state.
     """
 
-    __slots__ = ("candidates", "prefix", "rows")
+    __slots__ = (
+        "candidates",
+        "hint",
+        "last",
+        "prefix",
+        "prefix_ok",
+        "prunable",
+        "rows",
+    )
 
     def __init__(self, ladder: Ladder) -> None:
         self.rows = _rows(ladder)
-        self.prefix: dict[tuple[int, int, int, int, int | None], int | None] = {}
+        self.prefix: dict[tuple[int | None, ...], int | None] = {}
         self.candidates: tuple[bool, list[tuple[int, int]]] | None = None
+        self.last: tuple[int, int, range | None] | None = None
+        self.prunable: bool | None = None
+        self.prefix_ok = self.rows is not None and _prefix_ok(self.rows)
+        self.hint: list[int | None] = [None] * len(self.rows or ())
 
 
 def _int_pair(value: object) -> bool:
@@ -305,6 +325,39 @@ def _rows(ladder: Ladder) -> tuple[_Row, ...] | None:
             ),
         )
     return tuple(rows)
+
+
+def _prefix_ok(rows: tuple[_Row, ...]) -> bool:
+    """Whether every band's achievable counters form a prefix.
+
+    True when every index entry, weight and ``d`` is non-negative, which every
+    :meth:`Ladder.from_shape` ladder satisfies. Then, for any reserves ``(a, b)``
+    and band ``k``, the counters ``c >= W`` at which :func:`achievable` holds are
+    ``[W, E]`` for some ``E``, or none.
+
+    Proof. As ``c`` grows, ``ra = a - ceil(ia*c / 2**64)`` and ``rb`` do not
+    increase (``ia, ib >= 0``), and ``L = floor(w*c / W)`` does not decrease and
+    stays non-negative (``w >= 0``). Suppose band ``k`` fails at ``c``; it is
+    shown to fail at ``c + 1``. If ``ra`` or ``rb`` is negative at ``c``, it
+    stays negative. Otherwise ``ra, rb >= 0`` and the curve residual ``g < 0``:
+
+    * CL: ``g = ra*rb*p1q0 + L*X - L**2*d`` with ``X = ra*p0p1 + rb*q0q1``. With
+      ``L >= 0``, ``g`` does not decrease in ``ra`` or ``rb`` while both are
+      non-negative, so lowering them to their values at ``c + 1`` (both still
+      non-negative, or the band fails there) keeps ``g < 0``. Then, at the
+      lowered reserves, ``ra*rb*p1q0 >= 0`` and ``g < 0`` give ``L > 0`` and
+      ``X < L*d``, so growing ``L`` by ``j > 0`` changes ``g`` by
+      ``j*(X - (2L + j)*d) < 0``.
+    * Constant sum: ``g = ra*p0p1 + rb*q0q1 - L*d`` does not increase.
+
+    So once band ``k`` fails it fails at every larger counter. The witness test
+    :func:`is_witness` is not monotone in the counter; this concerns
+    :func:`achievable` alone.
+    """
+    return all(
+        nia <= 0 and nib <= 0 and weight >= 0 and d >= 0
+        for nia, nib, weight, _, _, _, _, _, _, _, _, d, _, _ in rows
+    )
 
 
 def _walk(ladder: Ladder) -> _Walk:
@@ -409,8 +462,18 @@ def _prefix_end(
 ) -> int | None:
     """The largest counter at which band ``k`` is achievable, or ``None``.
 
-    The search stops at ``ceiling``; ``None`` searches without one. Results are
-    memoised per ladder by the arguments.
+    The search starts at ``start`` and stops at ``ceiling``; ``None`` searches
+    without one (see :func:`_prefix_search`). Results are memoised per ladder.
+
+    When the ladder's achievable counters form a prefix ``[W, E]``
+    (:func:`_prefix_ok`), ``start >= W``, and there is no ceiling or
+    ``ceiling >= W`` and band ``k`` is not achievable at ``ceiling``, the result
+    is ``E`` (``None`` for an empty prefix) from every such start. Under that
+    guard the result is memoised without the start, it is ``None`` at once when
+    band ``k`` is not achievable at ``W``, and a search from ``start == W``,
+    which says nothing of where the end lies, starts instead at the band's last
+    such end (:attr:`_Walk.hint`) when that lies above ``W`` and below
+    ``ceiling``. Otherwise the search runs from ``start``, memoised with it.
     """
     walk = _walk(ladder)
     w_total = ladder.weight_total
@@ -425,16 +488,42 @@ def _prefix_end(
             start,
             ceiling,
         )
-    key = (a, b, k, start, ceiling)
     memo = walk.prefix
+    free_ok = (
+        walk.prefix_ok and w_total <= start and (ceiling is None or w_total <= ceiling)
+    )
+    # Written only when the guard held, so valid for any start at or above W.
+    free = (a, b, k, ceiling)
+    end = memo.get(free, _MISSING) if free_ok else _MISSING
+    if end is not _MISSING:
+        return end  # type: ignore[return-value]
+    key: tuple[int | None, ...] = (a, b, k, start, ceiling)
     end = memo.get(key, _MISSING)
-    if end is _MISSING:
-        holds = _holds(walk.rows[k], w_total, a, b)
+    if end is not _MISSING:
+        return end  # type: ignore[return-value]
+    holds = _holds(walk.rows[k], w_total, a, b)
+    if free_ok and (ceiling is None or not holds(ceiling)):
+        # The prefix is empty iff W fails; otherwise any start finds its end.
+        if holds(w_total):
+            hint = walk.hint[k]
+            if (
+                start == w_total
+                and hint is not None
+                and w_total < hint
+                and (ceiling is None or hint < ceiling)
+            ):
+                start = hint
+            end = _prefix_search(holds, w_total, start, ceiling)
+            walk.hint[k] = end
+        else:
+            end = None
+        key = free
+    else:
         end = _prefix_search(holds, w_total, start, ceiling)
-        if len(memo) >= _PREFIX_MEMO:
-            memo.clear()
-        memo[key] = end
-    return end  # type: ignore[return-value]
+    if len(memo) >= _PREFIX_MEMO:
+        memo.clear()
+    memo[key] = end
+    return end
 
 
 def _prefix_search(
@@ -443,7 +532,17 @@ def _prefix_search(
     start: int,
     ceiling: int | None,
 ) -> int | None:
-    """:func:`_prefix_end`'s gallop and bisection over ``holds``."""
+    """:func:`_prefix_end`'s gallop and bisection over ``holds``.
+
+    Gallops up from ``start`` while ``holds``, or down towards ``w_total`` while
+    not, then bisects the bracket. The upward gallop stops once its next probe
+    reaches ``ceiling`` without testing that probe, so when ``holds`` is true up
+    to ``ceiling - 1`` or beyond, the result is the probe less one, which depends
+    on ``start``. When ``holds`` is false below ``w_total`` and a prefix
+    ``[w_total, E]`` from it, ``start >= w_total``, and ``ceiling`` is ``None``
+    or at least ``w_total`` with ``holds(ceiling)`` false, the result is ``E``
+    from every such start (``None`` when the prefix is empty).
+    """
     step = 1
     if holds(start):
         lo = start
@@ -476,7 +575,13 @@ def _witness_in_band(
     k: int,
     near: int | None = None,
 ) -> Witness | None:
-    """Band ``k``'s witness for ``(a, b)``; the search starts at ``near``."""
+    """Band ``k``'s witness for ``(a, b)``; the search starts at ``near``.
+
+    A band outside the candidate bands has no witness and is not searched
+    (:func:`_outside_candidates`).
+    """
+    if _outside_candidates(ladder, a, b, k):
+        return None
     w_total = ladder.weight_total
     start = w_total if near is None else max(near, w_total)
     end = _prefix_end(ladder, a, b, k, start)
@@ -508,9 +613,52 @@ def _first_true(n: int, holds: Callable[[int], bool]) -> int:
 
 
 def _candidate_bands(ladder: Ladder, a: int, b: int) -> range | None:
-    """The bands whose counter bounds from P2-P5 overlap, or ``None``."""
-    index, n = ladder.index, ladder.n
+    """The bands whose counter bounds from P2-P5 overlap, or ``None``.
+
+    ``None`` when the index is not monotone or no band qualifies. The result for
+    the last ``(a, b)`` asked of a plain ladder is kept on its walk.
+
+    Write ``A_k, B_k`` for ``index[k]``, ``S_k, T_k`` for band ``k``'s
+    :func:`_coefficients` and ``s`` for ``_SLACK``. Band ``k`` is a candidate
+    when ``(a - s)·B_k <= b·(A_k + S_k)`` (``a_under_b``) and
+    ``(b - s)·A_k <= a·(B_k + T_k)`` (``b_under_a``).
+
+    Every band with a witness for ``(a, b)`` is in the range when the ladder
+    meets the premise of :func:`_prunable`: it is plain, every ``A_k, B_k, S_k,
+    T_k >= 0``, ``A_k`` and ``A_k + S_k`` do not increase in ``k``, and ``B_k``
+    and ``B_k + T_k`` do not decrease. Proof:
+
+    - Bounds. Let ``(c, k)`` be a witness, so ``c >= W > 0``. With
+      ``ca = ceil(A_k·c / 2^64)`` and ``cb = ceil(B_k·c / 2^64)``, P3 gives
+      ``b >= cb >= B_k·c / 2^64`` and P4 gives ``a - ca <= a_sat =
+      ceil(w·d·c / (W·p0·p1))``. ``S_k >= 2^64·w·d / (W·p0·p1)``, so
+      ``a_sat <= ceil(S_k·c / 2^64)``, and the two ceilings give
+      ``a - 2 < (A_k + S_k)·c / 2^64``.
+    - ``a_under_b(k)``. If ``B_k = 0`` the left side is 0 and the right side is
+      ``>= 0``, as ``b >= 0``. Otherwise ``c <= b·2^64 / B_k``, so
+      ``(a - 2)·B_k < (A_k + S_k)·b``, and ``s >= 2``. P2 and P5 give
+      ``b_under_a(k)`` the same way, with the sides exchanged.
+    - Order. If ``a < 0`` or ``b < 0`` no band has a witness, since ``ca, cb >=
+      0``. Otherwise ``(a - s)·B_k - b·(A_k + S_k)`` does not decrease in ``k``
+      when ``a >= s``, and is never positive when ``a < s``: ``a_under_b`` holds
+      on a prefix of the bands. Likewise ``b_under_a`` holds on a suffix. So the
+      two bisections find exactly where they change, ``lo <= k < hi``, and a band
+      outside ``[lo, hi)`` has no witness.
+    """
     walk = _walk(ladder)
+    cached = walk.rows is not None and int is type(a) is type(b)
+    last = walk.last
+    if cached and last is not None and last[0] == a and last[1] == b:
+        return last[2]
+    found = _candidate_range(ladder, walk, a, b)
+    if cached:
+        walk.last = (a, b, found)
+    return found
+
+
+def _candidate_range(ladder: Ladder, walk: _Walk, a: int, b: int) -> range | None:
+    """:func:`_candidate_bands`, without its one-entry cache."""
+    index, n = ladder.index, ladder.n
     if walk.rows is not None and walk.candidates is not None:
         monotone, sat = walk.candidates
         if not monotone:
@@ -535,6 +683,46 @@ def _candidate_bands(ladder: Ladder, a: int, b: int) -> range | None:
     lo = _first_true(n, b_under_a)
     hi = _first_true(n, lambda k: not a_under_b(k))
     return range(lo, hi) if lo < hi else None
+
+
+def _prunable(ladder: Ladder, walk: _Walk) -> bool:
+    """Whether the ladder meets :func:`_candidate_bands`' premise.
+
+    Plain (:func:`_rows`), with non-negative index entries and band
+    coefficients, ``index_a`` and ``index_a + coefficient_a`` non-increasing band
+    to band, and ``index_b`` and ``index_b + coefficient_b`` non-decreasing. A
+    ladder whose index is its bands' own (:func:`build_index`) qualifies: there
+    ``index_a[k] + coefficient_a[k] = index_a[k - 1]`` and
+    ``index_b[k] + coefficient_b[k] = index_b[k + 1]``, sums of positive
+    coefficients. Computed once per walk.
+    """
+    if walk.prunable is not None:
+        return walk.prunable
+    prunable = walk.rows is not None
+    if prunable:
+        sat = [_coefficients(band, ladder.weight_total) for band in ladder.bands]
+        a_side = [(ia, ia + sa) for (ia, _), (sa, _) in zip(ladder.index, sat)]
+        b_side = [(ib, ib + sb) for (_, ib), (_, sb) in zip(ladder.index, sat)]
+        prunable = (
+            all(min(entry) >= 0 for entry in (*ladder.index, *sat))
+            and all(x[0] >= y[0] and x[1] >= y[1] for x, y in zip(a_side, a_side[1:]))
+            and all(x[0] <= y[0] and x[1] <= y[1] for x, y in zip(b_side, b_side[1:]))
+        )
+    walk.prunable = prunable
+    return prunable
+
+
+def _outside_candidates(ladder: Ladder, a: int, b: int, k: int) -> bool:
+    """Whether band ``k`` is outside ``(a, b)``'s candidate bands.
+
+    Such a band has no witness (:func:`_candidate_bands`). ``False`` unless the
+    ladder meets the premise (:func:`_prunable`), ``a``, ``b`` and ``k`` are
+    exactly ``int`` and ``k`` is a band; ``None`` candidates never prune.
+    """
+    if not int is type(a) is type(b) is type(k) or not _prunable(ladder, _walk(ladder)):
+        return False
+    candidates = _candidate_bands(ladder, a, b)
+    return candidates is not None and 0 <= k < ladder.n and k not in candidates
 
 
 def _search_order(ladder: Ladder, a: int, b: int) -> list[int]:
@@ -708,12 +896,7 @@ class BandedQuote:
     filling may still be filled by a scooper that starts from another witness.
     ``False`` for an empty offer and an unpriceable state.
     """
-    _drain: _Plan | None = field(default=None, repr=False, compare=False)
-    _starts: tuple[tuple[Witness, _Plan], ...] = field(
-        default=(),
-        repr=False,
-        compare=False,
-    )
+    _drain: BandedDrain | None = field(default=None, repr=False, compare=False)
 
 
 def _fill(witness: Witness, band: Band, a_is_input: bool, dx: int, cap: int) -> int:
@@ -744,13 +927,148 @@ def _moved(
     )
 
 
-def _plan(  # noqa: C901, PLR0912, PLR0915
+class _PlanWalk:
+    """:func:`_plan`'s walk, suspended between two steps.
+
+    The walk starts from ``start`` (:func:`find_witness` when ``None``) with the
+    whole offer ``dx`` left. :meth:`advance` takes one step. The walk ends when
+    the offer is absorbed, the step guard runs out, no witness is found, a step
+    pays nothing, or a step pays but its end has no witness (``tail``).
+    """
+
+    __slots__ = (
+        "a",
+        "a_is_input",
+        "b",
+        "ended",
+        "guard",
+        "known",
+        "ladder",
+        "left",
+        "marks",
+        "memo",
+        "seed",
+        "steps",
+        "tail",
+    )
+
+    def __init__(
+        self,
+        ladder: Ladder,
+        a: int,
+        b: int,
+        dx: int,
+        a_is_input: bool,
+        start: Witness | None,
+    ) -> None:
+        self.ladder = ladder
+        self.a_is_input = a_is_input
+        self.a, self.b, self.left = a, b, dx
+        self.steps: list[BandedStep] = []
+        self.marks: list[_Mark] = []
+        self.guard = 2 * ladder.n + 2
+        self.known: Witness | None = start
+        self.seed: Witness | None = start
+        self.memo: dict[tuple[int, int], Witness | None] = {}
+        if start is not None:
+            self.memo[a, b] = start
+        self.tail: BandedStep | None = None
+        self.ended = False
+
+    def resume(self, drain: _LazyPlan) -> None:
+        """Take ``drain``'s steps while the offer outlasts them.
+
+        ``drain`` is a plan from the same state and start. Its steps are walked
+        only as far as this offer reaches.
+        """
+        i = 0
+        while (pair := drain.pair(i)) is not None:
+            step, mark = pair
+            if self.left <= step.amount_in:
+                break
+            self.steps.append(step)
+            self.marks.append(mark)
+            self.left -= step.amount_in
+            self.a, self.b = _moved(
+                self.a,
+                self.b,
+                self.a_is_input,
+                step.amount_in,
+                step.amount_out,
+            )
+            i += 1
+        if self.marks:
+            mark = self.marks[-1]
+            self.known, self.guard, self.seed = mark.after, mark.guard, mark.seed
+
+    def _lookup(self, a: int, b: int) -> Witness | None:
+        memo = self.memo
+        if (a, b) not in memo:
+            found = _seeded_witness(self.ladder, a, b, self.seed)
+            memo[a, b] = found
+            if found is not None:
+                self.seed = found
+        return memo[a, b]
+
+    def advance(self) -> bool:
+        """Take the next step; ``False`` once the walk has ended."""
+        if self.ended or self.left <= 0:
+            self.ended = True
+            return False
+        self.guard -= 1
+        if self.guard == 0:
+            self.ended = True
+            return False
+        before, self.known = self.known, None
+        if before is None:
+            before = self._lookup(self.a, self.b)
+            if before is None:
+                self.ended = True
+                return False
+        ladder, a_is_input, left = self.ladder, self.a_is_input, self.left
+        band = ladder.bands[before.band]
+        spend = _fill(before, band, a_is_input, left, _capacity(before, a_is_input))
+        got = band_output(before, band, a_is_input, spend) if spend > 0 else 0
+        if got <= 0:
+            self.ended = True
+            return False
+        after_ab = _moved(self.a, self.b, a_is_input, spend, got)
+        k = _next_band(ladder, before.band, a_is_input) if spend < left else before.band
+        after = None
+        if k is not None:
+            after = _witness_in_band(ladder, *after_ab, k, near=before.counter)
+        if after is None:
+            after = self._lookup(*after_ab)
+        step = BandedStep(witness=before, amount_in=spend, amount_out=got)
+        if after is None:
+            self.tail = step
+            self.ended = True
+            return False
+        self.marks.append(_Mark(after=after, guard=self.guard, seed=self.seed))
+        self.steps.append(step)
+        self.left -= spend
+        self.a, self.b = after_ab
+        self.known = after
+        return True
+
+    def plan(self) -> _Plan:
+        """The steps walked so far, as a plan."""
+        return _Plan(
+            tuple(self.steps),
+            tuple(self.marks),
+            (self.a, self.b),
+            self.left,
+            self.tail,
+        )
+
+
+def _plan(
     ladder: Ladder,
     a: int,
     b: int,
     dx: int,
     a_is_input: bool,
-    resume: _Plan | None = None,
+    resume: _LazyPlan | None = None,
     start: Witness | None = None,
 ) -> _Plan:
     """The steps for ``dx``; ``left > 0`` when it does not fill.
@@ -760,99 +1078,205 @@ def _plan(  # noqa: C901, PLR0912, PLR0915
     plan from the same state and start; its steps are reused while ``dx``
     outlasts them. ``tail`` is a step that paid but whose end has no witness.
     """
-    steps: list[BandedStep] = []
-    marks: list[_Mark] = []
-    left = dx
-    guard = 2 * ladder.n + 2
-    known: Witness | None = start
-    seed: Witness | None = start
-    memo: dict[tuple[int, int], Witness | None] = {}
-    if start is not None:
-        memo[a, b] = start
+    walker = _PlanWalk(ladder, a, b, dx, a_is_input, start)
     if resume is not None:
-        for step, mark in zip(resume.steps, resume.marks):
-            if left <= step.amount_in:
-                break
-            steps.append(step)
-            marks.append(mark)
-            left -= step.amount_in
-            a, b = _moved(a, b, a_is_input, step.amount_in, step.amount_out)
-        if marks:
-            known, guard, seed = marks[-1].after, marks[-1].guard, marks[-1].seed
-
-    def lookup(a: int, b: int) -> Witness | None:
-        nonlocal seed
-        if (a, b) not in memo:
-            found = _seeded_witness(ladder, a, b, seed)
-            memo[a, b] = found
-            if found is not None:
-                seed = found
-        return memo[a, b]
-
-    while left > 0:
-        guard -= 1
-        if guard == 0:
-            break
-        before, known = known, None
-        if before is None:
-            before = lookup(a, b)
-            if before is None:
-                break
-        band = ladder.bands[before.band]
-        spend = _fill(before, band, a_is_input, left, _capacity(before, a_is_input))
-        got = band_output(before, band, a_is_input, spend) if spend > 0 else 0
-        if got <= 0:
-            break
-        after_ab = _moved(a, b, a_is_input, spend, got)
-        k = _next_band(ladder, before.band, a_is_input) if spend < left else before.band
-        after = None
-        if k is not None:
-            after = _witness_in_band(ladder, *after_ab, k, near=before.counter)
-        if after is None:
-            after = lookup(*after_ab)
-        step = BandedStep(witness=before, amount_in=spend, amount_out=got)
-        if after is None:
-            return _Plan(tuple(steps), tuple(marks), (a, b), left, step)
-        steps.append(step)
-        marks.append(_Mark(after=after, guard=guard, seed=seed))
-        left -= spend
-        a, b = after_ab
-        known = after
-    return _Plan(tuple(steps), tuple(marks), (a, b), left)
+        walker.resume(resume)
+    while walker.advance():
+        pass
+    return walker.plan()
 
 
-def _drain_plan(
-    ladder: Ladder,
-    a: int,
-    b: int,
-    a_is_input: bool,
-    drain: BandedQuote | None,
-) -> _Plan:
-    if drain is not None and drain._drain is not None:
-        return drain._drain
-    return _plan(ladder, a, b, _LEDGER_MAX, a_is_input)
+class _LazyPlan:
+    """:func:`_plan` for an offer from a start, walked only as far as it is read.
 
+    Step ``i`` is walked when a reader first asks for it (:meth:`pair`), by
+    resuming the suspended walk. A walk taken in pieces is the walk taken at
+    once: each step is a function of the walk's state after the steps before it
+    (the reserves, the offer left, the step guard, the witness the step starts
+    from, the search seed and the witness memo), and that state is kept whole
+    between pieces. So every step and mark, and the end (``left``, the reserves
+    and ``tail``), equal :func:`_plan`'s for the same arguments, whichever reads
+    come first.
 
-def _start_drains(
-    ladder: Ladder,
-    a: int,
-    b: int,
-    a_is_input: bool,
-    drain: BandedQuote | None,
-    dx: int = _LEDGER_MAX,
-) -> tuple[tuple[Witness, _Plan], ...]:
-    """The witnesses other than :func:`find_witness`'s, each with its plan for ``dx``.
-
-    In band order; a ledger-max ``drain`` carries them.
+    Readers on several threads extend it under its lock; :attr:`walked` is
+    replaced, never mutated, so a reader holding it reads a prefix of the plan.
+    :attr:`end` is set after the :attr:`walked` that holds every step, so a reader
+    that finds the walk ended reads :attr:`walked` again to see all of it.
+    Copies and pickles keep the steps walked so far.
     """
-    if drain is not None and drain._drain is not None:
-        return drain._starts
-    cold = find_witness(ladder, a, b)
-    return tuple(
-        (witness, _plan(ladder, a, b, dx, a_is_input, start=witness))
-        for witness in tight_witnesses(ladder, a, b)
-        if cold is None or witness.band != cold.band
+
+    __slots__ = ("_lock", "_walker", "end", "walked")
+
+    def __init__(
+        self,
+        ladder: Ladder,
+        a: int,
+        b: int,
+        dx: int,
+        a_is_input: bool,
+        start: Witness | None = None,
+    ) -> None:
+        self._walker = _PlanWalk(ladder, a, b, dx, a_is_input, start)
+        self._lock = threading.Lock()
+        self.walked: tuple[tuple[BandedStep, _Mark], ...] = ()
+        """The steps walked so far, each with the mark after it."""
+        self.end: _Plan | None = None
+        """The whole plan, once the walk has ended."""
+
+    def __getstate__(self) -> tuple[_PlanWalk, tuple, _Plan | None]:
+        """The walk and the steps walked so far, without the lock."""
+        return (self._walker, self.walked, self.end)
+
+    def __setstate__(self, state: tuple[_PlanWalk, tuple, _Plan | None]) -> None:
+        """Restore :meth:`__getstate__`'s walk with a lock of its own."""
+        self._walker, self.walked, self.end = state
+        self._lock = threading.Lock()
+
+    def _extend(self, i: int | None) -> None:
+        """Walk through step ``i``, or to the end when ``None``."""
+        with self._lock:
+            walker = self._walker
+            while (i is None or len(walker.steps) <= i) and walker.advance():
+                pass
+            self.walked = tuple(zip(walker.steps, walker.marks))
+            if walker.ended:
+                self.end = walker.plan()
+
+    def pair(self, i: int) -> tuple[BandedStep, _Mark] | None:
+        """Step ``i`` and the mark after it, or ``None`` past the last step."""
+        walked = self.walked
+        if i < len(walked):
+            return walked[i]
+        if self.end is None:
+            self._extend(i)
+        walked = self.walked
+        return walked[i] if i < len(walked) else None
+
+    def whole(self) -> _Plan:
+        """The plan, walked to its end."""
+        if self.end is None:
+            self._extend(None)
+        return self.end  # type: ignore[return-value]
+
+    def reach(self, amount: int) -> int:
+        """``amount``, capped at the input of every step and the tail.
+
+        The steps are walked only until their input reaches ``amount``: every
+        step's input is positive, so the cap is decided there.
+        """
+        total = i = 0
+        while total < amount:
+            pair = self.pair(i)
+            if pair is None:
+                tail = self.whole().tail
+                if tail is not None:
+                    total += tail.amount_in
+                return min(amount, total)
+            total += pair[0].amount_in
+            i += 1
+        return amount
+
+
+class BandedDrain:
+    """One state and direction's quote of an offer, derived only as far as it is read.
+
+    The offer is the ledger max unless given; :func:`banded_quote` and
+    :func:`fillable_input` take a drain of a smaller offer as no drain. They read
+    a smaller offer off this offer's plan (the *drain*,
+    ``_plan(ladder, a, b, offer, a_is_input)``) and off each other
+    start's plan on a band edge. Those plans are walked only through the steps
+    the reads reach (:class:`_LazyPlan`), so small offers on a deep ladder walk
+    a step or two where the whole quote walks every band the offer could cross.
+    :meth:`quote` is the offer's own quote, derived on first use from the same
+    walk.
+
+    Every read equals the read without a drain, and equals the read after the
+    whole quote has been derived: the plans' steps do not depend on how far or
+    in what order they are walked. Readers on several threads may each derive
+    a memo once; the values agree.
+    """
+
+    __slots__ = (
+        "_cold",
+        "_quote",
+        "_starts",
+        "a",
+        "a_is_input",
+        "b",
+        "ladder",
+        "offer",
+        "raw",
     )
+
+    def __init__(
+        self,
+        ladder: Ladder,
+        a: int,
+        b: int,
+        a_is_input: bool,
+        offer: int = _LEDGER_MAX,
+    ) -> None:
+        """A drain of ``offer`` on ``ladder`` at ``(a, b)``; nothing is walked yet."""
+        self.ladder = ladder
+        self.a, self.b = a, b
+        self.a_is_input = a_is_input
+        self.offer = offer
+        self.raw = _LazyPlan(ladder, a, b, offer, a_is_input)
+        """The offer's plan from :func:`find_witness`'s start."""
+        self._cold: tuple[Witness | None] | None = None
+        self._starts: tuple[tuple[Witness, _LazyPlan], ...] | None = None
+        self._quote: BandedQuote | None = None
+
+    def witness(self) -> Witness | None:
+        """:func:`find_witness` of the state, memoised."""
+        cold = self._cold
+        if cold is None:
+            cold = self._cold = (find_witness(self.ladder, self.a, self.b),)
+        return cold[0]
+
+    def starts(self) -> tuple[tuple[Witness, _LazyPlan], ...]:
+        """The witnesses other than :meth:`witness`, each with its plan for the offer.
+
+        In band order; memoised. Each plan is walked only as far as it is read.
+        """
+        starts = self._starts
+        if starts is None:
+            cold = self.witness()
+            starts = self._starts = tuple(
+                (
+                    witness,
+                    _LazyPlan(
+                        self.ladder,
+                        self.a,
+                        self.b,
+                        self.offer,
+                        self.a_is_input,
+                        start=witness,
+                    ),
+                )
+                for witness in tight_witnesses(self.ladder, self.a, self.b)
+                if cold is None or witness.band != cold.band
+            )
+        return starts
+
+    def quote(self) -> BandedQuote:
+        """The quote of the whole offer, memoised.
+
+        ``banded_quote(ladder, a, b, offer, a_is_input)``; it carries this drain.
+        """
+        quote = self._quote
+        if quote is None:
+            if self.witness() is None:
+                quote = BandedQuote(
+                    amount_out=0,
+                    spent=0,
+                    bands=(),
+                    reserves_after=(self.a, self.b),
+                )
+            else:
+                quote = _read(self, self.offer)
+            self._quote = quote
+        return quote
 
 
 def _least(
@@ -862,7 +1286,7 @@ def _least(
     a_is_input: bool,
     dx: int,
     plan: _Plan,
-    starts: tuple[tuple[Witness, _Plan], ...],
+    starts: tuple[tuple[Witness, _LazyPlan], ...],
 ) -> _Plan:
     """The plan that pays least for ``dx``: ``plan`` or another start's that fills.
 
@@ -886,8 +1310,7 @@ def _quote(
     plan: _Plan,
     *,
     edge_state: bool,
-    drain: _Plan | None = None,
-    starts: tuple[tuple[Witness, _Plan], ...] = (),
+    drain: BandedDrain | None = None,
 ) -> BandedQuote:
     a1, b1 = plan.reserves_after
     return BandedQuote(
@@ -898,42 +1321,19 @@ def _quote(
         steps=plan.steps,
         edge_state=edge_state,
         _drain=drain,
-        _starts=starts,
     )
 
 
-def banded_quote(
-    ladder: Ladder,
-    a: int,
-    b: int,
-    dx: int,
-    a_is_input: bool,
-    *,
-    drain: BandedQuote | None = None,
-) -> BandedQuote:
-    """The quote for the largest part of ``dx`` that fills.
+def _read(drain: BandedDrain, dx: int) -> BandedQuote:
+    """:func:`banded_quote` of a positive ``dx`` on ``drain``'s priceable state.
 
-    The part that fills is decided from :func:`find_witness`'s start; on a band
-    edge its output is the least that any start which fills it pays.
-
-    ``drain`` is the ledger-max quote of the same ``ladder``, reserves and
-    direction (``banded_quote(ladder, a, b, 2**64 - 1, a_is_input)``), derived
-    when ``None``. The quote is read off its plan, and a ``drain`` that carries a
-    plan also stands in for :func:`find_witness`: only a priceable state's
-    ledger-max quote carries one. A ``drain`` of another state or direction
-    gives a wrong quote.
+    An offer below the drain's is read off the drain's plans; the drain's own
+    offer (at least the ledger max) is its quote, which carries the drain.
     """
-    # A ledger-max quote that carries its plan was priced from a witness of this
-    # state, so the state has one.
-    priced = drain is not None and drain._drain is not None
-    if dx <= 0 or (not priced and find_witness(ladder, a, b) is None):
-        return BandedQuote(amount_out=0, spent=0, bands=(), reserves_after=(a, b))
-    if dx >= _LEDGER_MAX:
-        raw = _plan(ladder, a, b, dx, a_is_input)
-        starts = _start_drains(ladder, a, b, a_is_input, None, dx)
-    else:
-        raw = _drain_plan(ladder, a, b, a_is_input, drain)
-        starts = _start_drains(ladder, a, b, a_is_input, drain)
+    ladder, a, b, a_is_input = drain.ladder, drain.a, drain.b, drain.a_is_input
+    raw, starts = drain.raw, drain.starts()
+    keep = dx >= _LEDGER_MAX
+    if not keep:
         plan = _plan(ladder, a, b, dx, a_is_input, raw)
         if plan.left == 0:
             return _quote(
@@ -948,7 +1348,6 @@ def banded_quote(
     plan = _plan(ladder, a, b, fill, a_is_input, raw)
     if fill > 0 and plan.left == 0:
         plan = _least(ladder, a, b, a_is_input, fill, plan, starts)
-    keep = dx >= _LEDGER_MAX
     return _quote(
         a,
         b,
@@ -956,9 +1355,58 @@ def banded_quote(
         fill,
         plan,
         edge_state=bool(starts),
-        drain=raw if keep else None,
-        starts=starts if keep else (),
+        drain=drain if keep else None,
     )
+
+
+def _carried(drain: BandedQuote | BandedDrain | None) -> BandedDrain | None:
+    """The drain a ``drain`` argument carries, if it can be read below the ledger max.
+
+    A smaller offer is read off a drain's plans only below the drain's offer, so
+    a drain of an offer under the ledger max carries none.
+    """
+    if isinstance(drain, BandedQuote):
+        drain = drain._drain
+    if drain is None or drain.offer < _LEDGER_MAX:
+        return None
+    return drain
+
+
+def banded_quote(
+    ladder: Ladder,
+    a: int,
+    b: int,
+    dx: int,
+    a_is_input: bool,
+    *,
+    drain: BandedQuote | BandedDrain | None = None,
+) -> BandedQuote:
+    """The quote for the largest part of ``dx`` that fills.
+
+    The part that fills is decided from :func:`find_witness`'s start; on a band
+    edge its output is the least that any start which fills it pays.
+
+    ``drain`` is the ledger-max quote of the same ``ladder``, reserves and
+    direction (``banded_quote(ladder, a, b, 2**64 - 1, a_is_input)``), or a
+    :class:`BandedDrain` of them; a fresh :class:`BandedDrain` when ``None`` or
+    when the drain's offer is below the ledger max.
+    The quote is read off the drain's plans, walked only through the steps it
+    reaches, and the drain stands in for :func:`find_witness`, which it
+    memoises. A ledger-max quote carries its drain unless its state is
+    unpriceable. A ``drain`` of another state or direction gives a wrong quote.
+    """
+    if dx <= 0:
+        return BandedQuote(amount_out=0, spent=0, bands=(), reserves_after=(a, b))
+    carried = _carried(drain)
+    if dx >= _LEDGER_MAX:
+        if carried is None or carried.offer != dx:
+            carried = BandedDrain(ladder, a, b, a_is_input, dx)
+        return carried.quote()
+    if carried is None:
+        carried = BandedDrain(ladder, a, b, a_is_input)
+    if carried.witness() is None:
+        return BandedQuote(amount_out=0, spent=0, bands=(), reserves_after=(a, b))
+    return _read(carried, dx)
 
 
 def _tight_top(
@@ -1056,16 +1504,12 @@ def _fillable(
     b: int,
     a_is_input: bool,
     amount: int,
-    drain: _Plan,
+    drain: _LazyPlan,
 ) -> int:
-    steps = drain.steps if drain.tail is None else (*drain.steps, drain.tail)
-    if not steps:
-        return 0
-
     def fills(dx: int) -> bool:
         return _plan(ladder, a, b, dx, a_is_input, drain).left == 0
 
-    dx = min(amount, sum(step.amount_in for step in steps))
+    dx = drain.reach(amount)
     for _ in range(_DESCENT):
         if dx <= 0:
             return 0
@@ -1097,7 +1541,7 @@ def fillable_input(
     a_is_input: bool,
     amount: int,
     *,
-    drain: BandedQuote | None = None,
+    drain: BandedQuote | BandedDrain | None = None,
 ) -> int:
     """The largest offer of at most ``amount`` that fills, ``0`` if none.
 
@@ -1106,13 +1550,11 @@ def fillable_input(
     long run of offers that do not, the search bisects and can miss an isolated
     larger fill. ``drain`` is as in :func:`banded_quote`.
     """
-    if amount <= 0 or find_witness(ladder, a, b) is None:
+    if amount <= 0:
         return 0
-    return _fillable(
-        ladder,
-        a,
-        b,
-        a_is_input,
-        amount,
-        _drain_plan(ladder, a, b, a_is_input, drain),
-    )
+    carried = _carried(drain)
+    if carried is None:
+        carried = BandedDrain(ladder, a, b, a_is_input)
+    if carried.witness() is None:
+        return 0
+    return _fillable(ladder, a, b, a_is_input, amount, carried.raw)

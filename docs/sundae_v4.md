@@ -98,13 +98,25 @@ dust offers and just past each band crossing, so `get_amount_in` reaches the
 output but may exceed the least such offer by a few units.
 
 A pool memoises what it derives from a reserve state (the witnesses, the
-ledger-max quote in each direction, `max_output`) for the last 64 states it has
-read, so quoting several offers on one state, or moving the reserves away and
-back, does not repeat that work. Shallow copies of a pool share these memos.
+ledger-max drain and quote in each direction, `max_output`) for the last 64
+states it has read, so quoting several offers on one state, or moving the
+reserves away and back, does not repeat that work. Shallow copies of a pool
+share these memos. A quote or `fillable_input` of an offer below the ledger max
+reads the ledger-max plan (`BandedDrain`) only through the steps the offer
+reaches; the ledger-max quote itself is derived on first use (a quote at the
+ledger max, `max_output`, `get_amount_in`) from the same walk. Either way the
+result is the one the whole plan gives.
 Off a band edge, `get_amount_in` reads its answer from the ledger-max quote's
 steps and certifies it with two quotes: the answer fills and reaches the output,
 and one unit less does not. On an edge, or when the certificate fails, it
 searches from the marginal-rate estimate instead. Both give the same result.
+
+The witness search skips bands that cannot prove the reserves: the ladder index
+bounds the counter a band's witness can have, and a band whose bounds do not
+admit the reserves is not searched. Every band that holds a witness passes this
+test (the proof is in `_candidate_bands`), so the witnesses and quotes are those
+of a search over every band. A ladder whose index is not its bands' own is
+searched in full unless it meets the proof's premise (`_prunable`).
 
 The ladder is not in the datum; `module_state` holds only its hash, and it is
 recovered from the module's `Create` / `Operate` redeemers. Only the current
