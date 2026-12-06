@@ -242,21 +242,35 @@ class _Walk:
     other ladder walks the generic path. The fast paths also require every
     numeric argument to be exactly ``int`` (``int is type(x)``, so no ``bool`` or
     other subclass) and fall back to the generic path otherwise. ``prefix``
-    memoises :func:`_prefix_end` by its arguments; ``candidates`` holds the
-    index's monotonicity and the band coefficients, ``last`` the candidate bands
-    of the last ``(a, b)`` asked, and ``prunable`` whether the ladder meets
-    :func:`_candidate_bands`' premise. The walk is not part of the ladder's
-    pickled or copied state.
+    memoises :func:`_prefix_end`: by ``(a, b, k, ceiling)`` where its end does
+    not depend on the start, else by ``(a, b, k, start, ceiling)``.
+    ``prefix_ok`` is whether every band's achievable counters form a prefix
+    (:func:`_prefix_ok`). ``hint`` holds, per band, the last start-independent
+    end found, where the next such search in that band from ``W`` starts.
+    ``candidates`` holds the index's monotonicity and the band coefficients,
+    ``last`` the candidate bands of the last ``(a, b)`` asked, and ``prunable``
+    whether the ladder meets :func:`_candidate_bands`' premise. The walk is not
+    part of the ladder's pickled or copied state.
     """
 
-    __slots__ = ("candidates", "last", "prefix", "prunable", "rows")
+    __slots__ = (
+        "candidates",
+        "hint",
+        "last",
+        "prefix",
+        "prefix_ok",
+        "prunable",
+        "rows",
+    )
 
     def __init__(self, ladder: Ladder) -> None:
         self.rows = _rows(ladder)
-        self.prefix: dict[tuple[int, int, int, int, int | None], int | None] = {}
+        self.prefix: dict[tuple[int | None, ...], int | None] = {}
         self.candidates: tuple[bool, list[tuple[int, int]]] | None = None
         self.last: tuple[int, int, range | None] | None = None
         self.prunable: bool | None = None
+        self.prefix_ok = self.rows is not None and _prefix_ok(self.rows)
+        self.hint: list[int | None] = [None] * len(self.rows or ())
 
 
 def _int_pair(value: object) -> bool:
@@ -310,6 +324,39 @@ def _rows(ladder: Ladder) -> tuple[_Row, ...] | None:
             ),
         )
     return tuple(rows)
+
+
+def _prefix_ok(rows: tuple[_Row, ...]) -> bool:
+    """Whether every band's achievable counters form a prefix.
+
+    True when every index entry, weight and ``d`` is non-negative, which every
+    :meth:`Ladder.from_shape` ladder satisfies. Then, for any reserves ``(a, b)``
+    and band ``k``, the counters ``c >= W`` at which :func:`achievable` holds are
+    ``[W, E]`` for some ``E``, or none.
+
+    Proof. As ``c`` grows, ``ra = a - ceil(ia*c / 2**64)`` and ``rb`` do not
+    increase (``ia, ib >= 0``), and ``L = floor(w*c / W)`` does not decrease and
+    stays non-negative (``w >= 0``). Suppose band ``k`` fails at ``c``; it is
+    shown to fail at ``c + 1``. If ``ra`` or ``rb`` is negative at ``c``, it
+    stays negative. Otherwise ``ra, rb >= 0`` and the curve residual ``g < 0``:
+
+    * CL: ``g = ra*rb*p1q0 + L*X - L**2*d`` with ``X = ra*p0p1 + rb*q0q1``. With
+      ``L >= 0``, ``g`` does not decrease in ``ra`` or ``rb`` while both are
+      non-negative, so lowering them to their values at ``c + 1`` (both still
+      non-negative, or the band fails there) keeps ``g < 0``. Then, at the
+      lowered reserves, ``ra*rb*p1q0 >= 0`` and ``g < 0`` give ``L > 0`` and
+      ``X < L*d``, so growing ``L`` by ``j > 0`` changes ``g`` by
+      ``j*(X - (2L + j)*d) < 0``.
+    * Constant sum: ``g = ra*p0p1 + rb*q0q1 - L*d`` does not increase.
+
+    So once band ``k`` fails it fails at every larger counter. The witness test
+    :func:`is_witness` is not monotone in the counter; this concerns
+    :func:`achievable` alone.
+    """
+    return all(
+        nia <= 0 and nib <= 0 and weight >= 0 and d >= 0
+        for nia, nib, weight, _, _, _, _, _, _, _, _, d, _, _ in rows
+    )
 
 
 def _walk(ladder: Ladder) -> _Walk:
@@ -414,8 +461,18 @@ def _prefix_end(
 ) -> int | None:
     """The largest counter at which band ``k`` is achievable, or ``None``.
 
-    The search stops at ``ceiling``; ``None`` searches without one. Results are
-    memoised per ladder by the arguments.
+    The search starts at ``start`` and stops at ``ceiling``; ``None`` searches
+    without one (see :func:`_prefix_search`). Results are memoised per ladder.
+
+    When the ladder's achievable counters form a prefix ``[W, E]``
+    (:func:`_prefix_ok`), ``start >= W``, and there is no ceiling or
+    ``ceiling >= W`` and band ``k`` is not achievable at ``ceiling``, the result
+    is ``E`` (``None`` for an empty prefix) from every such start. Under that
+    guard the result is memoised without the start, it is ``None`` at once when
+    band ``k`` is not achievable at ``W``, and a search from ``start == W``,
+    which says nothing of where the end lies, starts instead at the band's last
+    such end (:attr:`_Walk.hint`) when that lies above ``W`` and below
+    ``ceiling``. Otherwise the search runs from ``start``, memoised with it.
     """
     walk = _walk(ladder)
     w_total = ladder.weight_total
@@ -430,16 +487,42 @@ def _prefix_end(
             start,
             ceiling,
         )
-    key = (a, b, k, start, ceiling)
     memo = walk.prefix
+    free_ok = (
+        walk.prefix_ok and w_total <= start and (ceiling is None or w_total <= ceiling)
+    )
+    # Written only when the guard held, so valid for any start at or above W.
+    free = (a, b, k, ceiling)
+    end = memo.get(free, _MISSING) if free_ok else _MISSING
+    if end is not _MISSING:
+        return end  # type: ignore[return-value]
+    key: tuple[int | None, ...] = (a, b, k, start, ceiling)
     end = memo.get(key, _MISSING)
-    if end is _MISSING:
-        holds = _holds(walk.rows[k], w_total, a, b)
+    if end is not _MISSING:
+        return end  # type: ignore[return-value]
+    holds = _holds(walk.rows[k], w_total, a, b)
+    if free_ok and (ceiling is None or not holds(ceiling)):
+        # The prefix is empty iff W fails; otherwise any start finds its end.
+        if holds(w_total):
+            hint = walk.hint[k]
+            if (
+                start == w_total
+                and hint is not None
+                and w_total < hint
+                and (ceiling is None or hint < ceiling)
+            ):
+                start = hint
+            end = _prefix_search(holds, w_total, start, ceiling)
+            walk.hint[k] = end
+        else:
+            end = None
+        key = free
+    else:
         end = _prefix_search(holds, w_total, start, ceiling)
-        if len(memo) >= _PREFIX_MEMO:
-            memo.clear()
-        memo[key] = end
-    return end  # type: ignore[return-value]
+    if len(memo) >= _PREFIX_MEMO:
+        memo.clear()
+    memo[key] = end
+    return end
 
 
 def _prefix_search(
@@ -448,7 +531,17 @@ def _prefix_search(
     start: int,
     ceiling: int | None,
 ) -> int | None:
-    """:func:`_prefix_end`'s gallop and bisection over ``holds``."""
+    """:func:`_prefix_end`'s gallop and bisection over ``holds``.
+
+    Gallops up from ``start`` while ``holds``, or down towards ``w_total`` while
+    not, then bisects the bracket. The upward gallop stops once its next probe
+    reaches ``ceiling`` without testing that probe, so when ``holds`` is true up
+    to ``ceiling - 1`` or beyond, the result is the probe less one, which depends
+    on ``start``. When ``holds`` is false below ``w_total`` and a prefix
+    ``[w_total, E]`` from it, ``start >= w_total``, and ``ceiling`` is ``None``
+    or at least ``w_total`` with ``holds(ceiling)`` false, the result is ``E``
+    from every such start (``None`` when the prefix is empty).
+    """
     step = 1
     if holds(start):
         lo = start
