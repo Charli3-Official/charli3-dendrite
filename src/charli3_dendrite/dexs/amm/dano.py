@@ -786,6 +786,22 @@ class DanoCLMMState(AbstractConstantLiquidityPoolState):
             (d.sqrt_upper_price.numerator, d.sqrt_upper_price.denominator),
         )
 
+    def min_amount_in(self, unit: str) -> int:
+        """The smallest input of ``unit`` the pool's validator accepts in a swap.
+
+        The datum's ``min_x_change`` for a tokenX input and ``min_y_change`` for
+        a tokenY input. The validator refuses a swap whose input is below it.
+
+        Raises:
+            ValueError: ``unit`` is neither tokenX nor tokenY.
+        """
+        d = self._datum
+        if unit == d.unit_x:
+            return d.min_x_change
+        if unit == d.unit_y:
+            return d.min_y_change
+        raise ValueError(f"Asset {unit} does not belong to pool {d.unit_x}/{d.unit_y}")
+
     # --- spec-driven helpers ----------------------------------------------
 
     def active_liquidity(self, staking_reward: int = 0) -> tuple[int, int]:
@@ -991,6 +1007,12 @@ class DanoCLMMState(AbstractConstantLiquidityPoolState):
         cur_epoch = _current_epoch_mainnet(now_ms)
 
         delta_amount = self._delta_from_in_assets(in_assets)
+        minimum = self.min_amount_in(in_assets.unit())
+        if abs(delta_amount) < minimum:
+            raise InvalidPoolError(
+                f"Swap input {abs(delta_amount)} is below the pool's minimum input "
+                f"{minimum}; the validator rejects it.",
+            )
 
         # Rebuild the pool input UTxO. Address is fetched from the pool tx so we
         # pick up the correct form (addr1x… or addr1w…); the addr1x delegation
