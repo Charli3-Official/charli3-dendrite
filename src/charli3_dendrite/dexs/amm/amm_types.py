@@ -435,6 +435,22 @@ class AbstractConstantLiquidityPoolState(AbstractPoolState):
             return int(fee[0])
         return int(fee)
 
+    def min_amount_in(self, unit: str) -> int:
+        """The smallest input of ``unit`` the pool accepts in one swap.
+
+        A pool's validator may refuse a swap whose input is below a minimum for
+        the side it is paid into. ``get_amount_out`` and ``get_amount_in`` quote
+        the band's curve at any size; a caller sizing a trade keeps each input at
+        zero or at least this minimum. Defaults to ``0`` (no minimum).
+
+        Args:
+            unit (str): The unit of the input.
+
+        Returns:
+            int: The minimum input, in base units of ``unit``.
+        """
+        return 0
+
     # ── generic single-band CLMM math ────────────────────────────────────────
     def virtual_reserves(self) -> tuple[int, int]:
         """Virtual reserves ``(a_v, b_v)`` of the active band (aligned to a, b).
