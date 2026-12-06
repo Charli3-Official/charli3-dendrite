@@ -106,6 +106,13 @@ steps and certifies it with two quotes: the answer fills and reaches the output,
 and one unit less does not. On an edge, or when the certificate fails, it
 searches from the marginal-rate estimate instead. Both give the same result.
 
+The witness search skips bands that cannot prove the reserves: the ladder index
+bounds the counter a band's witness can have, and a band whose bounds do not
+admit the reserves is not searched. Every band that holds a witness passes this
+test (the proof is in `_candidate_bands`), so the witnesses and quotes are those
+of a search over every band. A ladder whose index is not its bands' own is
+searched in full unless it meets the proof's premise (`_prunable`).
+
 The ladder is not in the datum; `module_state` holds only its hash, and it is
 recovered from the module's `Create` / `Operate` redeemers. Only the current
 build of the module is priced: a vault bound to any other build fails with
