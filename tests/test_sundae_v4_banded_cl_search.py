@@ -508,10 +508,6 @@ def _amounts(rng: random.Random) -> list[int]:
     return [1, rng.randrange(1, 10**9), rng.randrange(1, 10**15)]
 
 
-def _quote_fields(quote: bcl.BandedQuote) -> tuple:
-    return (quote, quote._drain, quote._starts)
-
-
 def test_quotes_are_unchanged(spy: _Spy) -> None:
     rng = random.Random(3)
     for _, ladder, (a, b) in CASES[::3]:
@@ -519,7 +515,7 @@ def test_quotes_are_unchanged(spy: _Spy) -> None:
         for a_is_input in (True, False):
             drain = banded_quote(ladder, a, b, LEDGER_MAX, a_is_input)
             ref_drain = _unpruned(banded_quote, twin, a, b, LEDGER_MAX, a_is_input)
-            assert _quote_fields(drain) == _quote_fields(ref_drain)
+            assert drain == ref_drain
             for dx in _amounts(rng):
                 assert banded_quote(
                     ladder,
