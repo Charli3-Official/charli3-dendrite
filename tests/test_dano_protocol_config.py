@@ -10,6 +10,10 @@ config UTxO does not break either.
 from __future__ import annotations
 
 import json
+import os
+import threading
+import time
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -104,6 +108,21 @@ def clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
     return c
 
 
+@pytest.fixture(autouse=True)
+def _protocol_config_lock(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Each test starts with a free protocol-config lock and no read in flight.
+
+    The lock in place when the test ends (one the test swapped in, if any) must
+    be free and no read may be marked in flight: a caller that returned without
+    releasing the lock would stall every later caller.
+    """
+    monkeypatch.setattr(DanoCLMMState, "_protocol_config_lock", threading.Lock())
+    monkeypatch.setattr(DanoCLMMState, "_protocol_config_read_started_at", None)
+    yield
+    assert not DanoCLMMState._protocol_config_lock.locked(), "lock left held"
+    assert DanoCLMMState._protocol_config_read_started_at is None
+
+
 def _use_backend(monkeypatch: pytest.MonkeyPatch, backend: object | None) -> None:
     monkeypatch.setattr(backend_module, "BACKEND", backend)
     monkeypatch.setattr(backend_module, "set_default_backend", lambda: None)
@@ -177,6 +196,7 @@ def test_fallback_without_backend(monkeypatch: pytest.MonkeyPatch) -> None:
     assert _pool().batcher_fee() == Assets(lovelace=500_000)
     assert DanoCLMMState._batcher == Assets(lovelace=500_000)
     assert DanoCLMMState.protocol_config().out_ref == PROTOCOL_CONFIG_OUT_REF_MAINNET
+    assert DanoCLMMState._protocol_config_checked_at is None
 
 
 def test_keeps_the_last_known_config_when_the_backend_has_no_answer(
@@ -202,6 +222,437 @@ def test_keeps_the_last_known_config_when_the_backend_has_no_answer(
     monkeypatch.setattr(fake, "get_datum_from_address", _fails)
     clock.now += dano.PROTOCOL_CONFIG_CACHE_TTL_SECONDS + 1
     assert pool.batcher_fee() == Assets(lovelace=SWAP_FEE)
+
+
+# Upper bound on any wait a test makes; a passing run never reaches it.
+_WAIT_SECONDS = 10.0
+
+
+class _BlockingBackend(_FakeBackend):
+    """Holds each protocol-config read open until ``release`` is set."""
+
+    def __init__(self, swap_fee: int) -> None:
+        super().__init__(swap_fee=swap_fee)
+        self.started = threading.Event()
+        self.release = threading.Event()
+        self.reads_started = 0
+        # Set when a read is never released. Recorded rather than raised: the
+        # read's own error handling would swallow an exception raised here.
+        self.release_timed_out = False
+
+    def get_datum_from_address(
+        self,
+        address: Address,
+        asset: str | None = None,
+    ) -> ScriptReference | None:
+        self.reads_started += 1
+        self.started.set()
+        if not self.release.wait(_WAIT_SECONDS):
+            self.release_timed_out = True
+        return super().get_datum_from_address(address, asset)
+
+
+class _TracingLock:
+    """Wraps a lock; signals ``acquiring`` when a caller tries to take it.
+
+    ``timeouts`` records the timeout of every attempt to take the lock.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.acquiring = threading.Event()
+        self.timeouts: list[float] = []
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        self.timeouts.append(timeout)
+        self.acquiring.set()
+        return self._lock.acquire(blocking, timeout)
+
+    def release(self) -> None:
+        self._lock.release()
+
+    def locked(self) -> bool:
+        return self._lock.locked()
+
+
+class _Caller(threading.Thread):
+    """Calls ``protocol_config`` on its own thread and keeps the answer."""
+
+    def __init__(self, done: threading.Event | None = None) -> None:
+        super().__init__(daemon=True)
+        self.done = done
+        self.result: dano.DanoProtocolConfig | None = None
+
+    def run(self) -> None:
+        self.result = DanoCLMMState.protocol_config()
+        if self.done is not None:
+            self.done.set()
+
+    def finish(self) -> dano.DanoProtocolConfig | None:
+        self.join(_WAIT_SECONDS)
+        assert not self.is_alive(), "protocol_config did not return"
+        return self.result
+
+
+class _Threads:
+    """Blocking backends and caller threads, released and joined on teardown."""
+
+    def __init__(self) -> None:
+        self.backends: list[_BlockingBackend] = []
+        self.callers: list[_Caller] = []
+
+    def backend(self, swap_fee: int) -> _BlockingBackend:
+        backend = _BlockingBackend(swap_fee=swap_fee)
+        self.backends.append(backend)
+        return backend
+
+    def caller(self, done: threading.Event | None = None) -> _Caller:
+        caller = _Caller(done=done)
+        self.callers.append(caller)
+        caller.start()
+        return caller
+
+    def close(self) -> None:
+        for backend in self.backends:
+            backend.release.set()
+        for caller in self.callers:
+            caller.join(_WAIT_SECONDS)
+
+
+@pytest.fixture()
+def threads(clock: _Clock) -> Iterator[_Threads]:  # noqa: ARG001
+    """Releases every blocked read and joins every caller after the test.
+
+    Depends on ``clock`` so the threads finish before the patched cache state
+    is restored, and no read is left holding the lock into the next test.
+    """
+    t = _Threads()
+    try:
+        yield t
+    finally:
+        t.close()
+    assert not [c for c in t.callers if c.is_alive()], "a caller did not return"
+    assert not [
+        b for b in t.backends if b.release_timed_out
+    ], "a blocked read was never released"
+
+
+def test_concurrent_caller_waits_for_the_read_in_flight(
+    monkeypatch: pytest.MonkeyPatch,
+    threads: _Threads,
+) -> None:
+    """A caller arriving during a read gets the config that read returns.
+
+    It is not handed the previous config as if it were fresh, and the backend
+    is read once.
+    """
+    monkeypatch.setattr(dano, "PROTOCOL_CONFIG_READ_WAIT_SECONDS", _WAIT_SECONDS)
+    fake = threads.backend(swap_fee=SWAP_FEE)
+    _use_backend(monkeypatch, fake)
+    lock = _TracingLock()
+    monkeypatch.setattr(DanoCLMMState, "_protocol_config_lock", lock)
+
+    first = threads.caller()
+    assert fake.started.wait(_WAIT_SECONDS)
+
+    # The second caller either returns or blocks on the lock; wait for one.
+    lock.acquiring.clear()
+    second = threads.caller(done=lock.acquiring)
+    assert lock.acquiring.wait(_WAIT_SECONDS)
+
+    fake.release.set()
+    assert first.finish() == second.finish()
+    assert second.result is not None
+    assert second.result.swap_fee == SWAP_FEE
+    assert second.result.out_ref == (MOVED_TX, 0)
+    assert len(fake.calls) == 1
+    assert not fake.release_timed_out
+    assert not lock.locked()
+
+
+def test_caller_past_the_wait_bound_gets_the_last_known_config(
+    clock: _Clock,
+    monkeypatch: pytest.MonkeyPatch,
+    threads: _Threads,
+) -> None:
+    """A read outlasting the wait bound does not hold up other callers.
+
+    The caller that gave up waiting returns the last known config without
+    reading the backend, and leaves the check time stale.
+    """
+    monkeypatch.setattr(dano, "PROTOCOL_CONFIG_READ_WAIT_SECONDS", 0.05)
+    fake = threads.backend(swap_fee=SWAP_FEE)
+    _use_backend(monkeypatch, fake)
+    last_known = dano.DanoProtocolConfig(
+        out_ref=("cd" * 32, 1),
+        platform_fee_rate=PLATFORM_FEE_RATE,
+        swap_fee=NEW_SWAP_FEE,
+    )
+    stale_at = clock.now - dano.PROTOCOL_CONFIG_CACHE_TTL_SECONDS - 1
+    monkeypatch.setattr(DanoCLMMState, "_protocol_config", last_known)
+    monkeypatch.setattr(DanoCLMMState, "_protocol_config_checked_at", stale_at)
+
+    first = threads.caller()
+    assert fake.started.wait(_WAIT_SECONDS)
+
+    second = threads.caller()
+    assert second.finish() == last_known
+    assert DanoCLMMState._protocol_config_checked_at == stale_at
+    assert not DanoCLMMState._protocol_config_is_fresh()
+    assert fake.reads_started == 1
+
+    fake.release.set()
+    assert first.finish() is not None
+    assert first.result is not None
+    assert first.result.swap_fee == SWAP_FEE
+    assert DanoCLMMState._protocol_config_checked_at == clock.now
+    assert len(fake.calls) == 1
+    assert not fake.release_timed_out
+
+
+def test_check_time_is_stamped_when_the_read_completes(
+    clock: _Clock,
+    monkeypatch: pytest.MonkeyPatch,
+    threads: _Threads,
+) -> None:
+    """The check time is not advanced while a read is in flight."""
+    fake = threads.backend(swap_fee=SWAP_FEE)
+    _use_backend(monkeypatch, fake)
+
+    caller = threads.caller()
+    assert fake.started.wait(_WAIT_SECONDS)
+    assert DanoCLMMState._protocol_config_checked_at is None
+    assert DanoCLMMState._protocol_config == dano.PINNED_PROTOCOL_CONFIG
+    assert DanoCLMMState._protocol_config_read_started_at == clock.now
+
+    fake.release.set()
+    assert caller.finish() is not None
+    assert DanoCLMMState._protocol_config_checked_at == clock.now
+    assert DanoCLMMState._protocol_config_read_started_at is None
+    assert DanoCLMMState._protocol_config.swap_fee == SWAP_FEE
+    assert not fake.release_timed_out
+
+
+def _no_answer(address: Address, asset: str | None = None) -> None:  # noqa: ARG001
+    return None
+
+
+def _fails(address: Address, asset: str | None = None) -> None:  # noqa: ARG001
+    raise ConnectionError("backend unavailable")
+
+
+@pytest.mark.parametrize("read", [_no_answer, _fails], ids=["no_answer", "fails"])
+def test_unanswered_read_is_not_repeated_within_the_ttl(
+    clock: _Clock,
+    monkeypatch: pytest.MonkeyPatch,
+    read: object,
+) -> None:
+    """An empty or failed read keeps the last config and stamps the check time."""
+    fake = _FakeBackend(swap_fee=SWAP_FEE)
+    calls: list[str | None] = []
+
+    def _read(address: Address, asset: str | None = None) -> None:
+        calls.append(asset)
+        return read(address, asset)  # type: ignore[operator]
+
+    monkeypatch.setattr(fake, "get_datum_from_address", _read)
+    _use_backend(monkeypatch, fake)
+
+    assert DanoCLMMState.protocol_config() == dano.PINNED_PROTOCOL_CONFIG
+    assert DanoCLMMState._protocol_config_checked_at == clock.now
+    assert DanoCLMMState._protocol_config_read_started_at is None
+    clock.now += dano.PROTOCOL_CONFIG_CACHE_TTL_SECONDS - 1
+    assert DanoCLMMState.protocol_config() == dano.PINNED_PROTOCOL_CONFIG
+    assert len(calls) == 1
+
+    clock.now += 2
+    assert DanoCLMMState.protocol_config() == dano.PINNED_PROTOCOL_CONFIG
+    assert len(calls) == 2  # noqa: PLR2004
+    assert DanoCLMMState._protocol_config_checked_at == clock.now
+
+
+class _Interrupted(BaseException):
+    """Stands in for an interruption raised during a read (not an ``Exception``)."""
+
+
+def test_interrupted_read_is_not_stamped_and_frees_the_read(
+    clock: _Clock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A read interrupted by a ``BaseException`` propagates it and stamps nothing.
+
+    The config stays due for a read, no read is left marked in flight and the
+    lock is free (checked at teardown), so the next caller reads again.
+    """
+    fake = _FakeBackend(swap_fee=SWAP_FEE)
+
+    def _interrupt(address: Address, asset: str | None = None) -> None:  # noqa: ARG001
+        raise _Interrupted
+
+    monkeypatch.setattr(fake, "get_datum_from_address", _interrupt)
+    _use_backend(monkeypatch, fake)
+
+    with pytest.raises(_Interrupted):
+        DanoCLMMState.protocol_config()
+    assert DanoCLMMState._protocol_config_checked_at is None
+    assert DanoCLMMState._protocol_config_read_started_at is None
+    assert not DanoCLMMState._protocol_config_lock.locked()
+    assert DanoCLMMState._protocol_config == dano.PINNED_PROTOCOL_CONFIG
+
+    answering = _FakeBackend(swap_fee=NEW_SWAP_FEE)
+    _use_backend(monkeypatch, answering)
+    assert DanoCLMMState.protocol_config().swap_fee == NEW_SWAP_FEE
+    assert DanoCLMMState._protocol_config_checked_at == clock.now
+    assert len(answering.calls) == 1
+
+
+_LAST_KNOWN = dano.DanoProtocolConfig(
+    out_ref=("cd" * 32, 1),
+    platform_fee_rate=PLATFORM_FEE_RATE,
+    swap_fee=NEW_SWAP_FEE,
+)
+
+
+@dataclass
+class _ReadInFlight:
+    backend: _BlockingBackend
+    lock: _TracingLock
+    reader: _Caller
+    stale_at: float
+
+
+def _hold_a_read_open(
+    clock: _Clock,
+    monkeypatch: pytest.MonkeyPatch,
+    threads: _Threads,
+    wait_seconds: float,
+) -> _ReadInFlight:
+    """Start a read at ``clock.now`` over a stale cache and hold it open."""
+    monkeypatch.setattr(dano, "PROTOCOL_CONFIG_READ_WAIT_SECONDS", wait_seconds)
+    fake = threads.backend(swap_fee=SWAP_FEE)
+    _use_backend(monkeypatch, fake)
+    lock = _TracingLock()
+    monkeypatch.setattr(DanoCLMMState, "_protocol_config_lock", lock)
+    stale_at = clock.now - dano.PROTOCOL_CONFIG_CACHE_TTL_SECONDS - 1
+    monkeypatch.setattr(DanoCLMMState, "_protocol_config", _LAST_KNOWN)
+    monkeypatch.setattr(DanoCLMMState, "_protocol_config_checked_at", stale_at)
+
+    reader = threads.caller()
+    assert fake.started.wait(_WAIT_SECONDS)
+    assert DanoCLMMState._protocol_config_read_started_at == clock.now
+    lock.timeouts.clear()
+    return _ReadInFlight(backend=fake, lock=lock, reader=reader, stale_at=stale_at)
+
+
+def _finish_the_read(clock: _Clock, read: _ReadInFlight) -> None:
+    read.backend.release.set()
+    result = read.reader.finish()
+    assert result is not None
+    assert result.swap_fee == SWAP_FEE
+    assert DanoCLMMState._protocol_config_checked_at == clock.now
+    assert DanoCLMMState._protocol_config_read_started_at is None
+    assert len(read.backend.calls) == 1
+    assert not read.backend.release_timed_out
+    assert not read.lock.locked()
+
+
+def test_callers_after_the_wait_bound_do_not_wait(
+    clock: _Clock,
+    monkeypatch: pytest.MonkeyPatch,
+    threads: _Threads,
+) -> None:
+    """Once the bound has passed since a read started, callers stop waiting on it.
+
+    Each caller returns the last known config at once, without trying the
+    lock, reading the backend or stamping the check time, so several calls
+    together take less than one bound.
+    """
+    wait_seconds = 0.2
+    calls = 5
+    read = _hold_a_read_open(clock, monkeypatch, threads, wait_seconds)
+    clock.now += wait_seconds
+
+    results = [DanoCLMMState.protocol_config() for _ in range(calls)]
+
+    assert results == [_LAST_KNOWN] * calls
+    assert read.lock.timeouts == []
+    assert read.backend.reads_started == 1
+    assert DanoCLMMState._protocol_config_checked_at == read.stale_at
+
+    _finish_the_read(clock, read)
+
+
+def test_caller_within_the_wait_bound_waits_only_the_remainder(
+    clock: _Clock,
+    monkeypatch: pytest.MonkeyPatch,
+    threads: _Threads,
+) -> None:
+    """A caller arriving part-way through the bound waits only for the rest of it."""
+    remainder = 0.05
+    read = _hold_a_read_open(clock, monkeypatch, threads, _WAIT_SECONDS)
+    clock.now += _WAIT_SECONDS - remainder
+
+    started = time.monotonic()
+    assert DanoCLMMState.protocol_config() == _LAST_KNOWN
+    elapsed = time.monotonic() - started
+
+    assert read.lock.timeouts == [pytest.approx(remainder)]
+    assert elapsed < _WAIT_SECONDS / 2
+    assert read.backend.reads_started == 1
+    assert DanoCLMMState._protocol_config_checked_at == read.stale_at
+
+    _finish_the_read(clock, read)
+
+
+class _CompletingLock(_TracingLock):
+    """Stamps the check time as it is taken, as if a read had just completed."""
+
+    def __init__(self, clock: _Clock) -> None:
+        super().__init__()
+        self._clock = clock
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        acquired = super().acquire(blocking, timeout)
+        if acquired:
+            DanoCLMMState._protocol_config_checked_at = self._clock.now
+        return acquired
+
+
+def test_caller_finding_the_config_fresh_under_the_lock_releases_it(
+    clock: _Clock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A caller whose re-check finds a completed read returns it and frees the lock."""
+    fake = _FakeBackend(swap_fee=SWAP_FEE)
+    _use_backend(monkeypatch, fake)
+    lock = _CompletingLock(clock)
+    monkeypatch.setattr(DanoCLMMState, "_protocol_config_lock", lock)
+
+    assert DanoCLMMState.protocol_config() == dano.PINNED_PROTOCOL_CONFIG
+    assert len(lock.timeouts) == 1
+    assert fake.calls == []
+    assert not lock.locked()
+    assert DanoCLMMState._protocol_config_read_started_at is None
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="the platform has no fork")
+def test_forked_child_gets_a_free_protocol_config_lock() -> None:
+    """A lock held when the process forks is free in the child, with no read in flight."""
+    held = DanoCLMMState._protocol_config_lock
+    assert held.acquire(timeout=_WAIT_SECONDS)
+    DanoCLMMState._protocol_config_read_started_at = 1.0
+    try:
+        pid = os.fork()
+        if pid == 0:  # pragma: no cover - runs in the child
+            lock = DanoCLMMState._protocol_config_lock
+            free = lock is not held and not lock.locked()
+            idle = DanoCLMMState._protocol_config_read_started_at is None
+            os._exit(0 if free and idle else 1)
+        _, status = os.waitpid(pid, 0)
+    finally:
+        DanoCLMMState._protocol_config_read_started_at = None
+        held.release()
+    assert os.waitstatus_to_exitcode(status) == 0
 
 
 def _config_utxo(
