@@ -16,6 +16,8 @@ follows the direct-spend pattern established by `splash.py`:
 """
 
 import logging
+import os
+import threading
 import time
 from dataclasses import dataclass
 from dataclasses import replace
@@ -44,6 +46,7 @@ from pycardano.serialization import ByteString
 from pycardano.serialization import CBORSerializable
 
 from charli3_dendrite.backend import get_backend
+from charli3_dendrite.backend.backend_base import AbstractBackend
 from charli3_dendrite.dataclasses.datums import OrderDatum
 from charli3_dendrite.dataclasses.datums import OrderType
 from charli3_dendrite.dataclasses.datums import PoolDatum
@@ -115,6 +118,13 @@ PROTOCOL_CONFIG_PLATFORM_FEE_RATE_MAINNET = 1000
 PROTOCOL_CONFIG_SWAP_FEE_MAINNET = 500_000
 # How long a protocol config read from the backend is reused.
 PROTOCOL_CONFIG_CACHE_TTL_SECONDS = 300.0
+# How long after a protocol-config read starts other callers wait for it before
+# falling back to the last known config. Long enough to cover a normal backend
+# round-trip, so concurrent callers usually get the fresh config; short enough
+# that a hung read stalls other callers only briefly, not for as long as the
+# read itself. The bound runs from the start of the read, so once it has
+# passed, callers stop waiting on that read altogether.
+PROTOCOL_CONFIG_READ_WAIT_SECONDS = 5.0
 
 
 @dataclass(frozen=True)
@@ -484,10 +494,19 @@ class DanoCLMMState(AbstractConstantLiquidityPoolState):
     _batcher: ClassVar[Assets] = Assets(lovelace=PROTOCOL_CONFIG_SWAP_FEE_MAINNET)
     _deposit: ClassVar[Assets] = Assets(lovelace=0)
 
-    # Protocol config read through the backend, and the ``_clock`` time of the
-    # last read (``None``: never read).
+    # Protocol config read through the backend, and the ``_clock`` time at
+    # which the last read completed (``None``: never read). The lock lets one
+    # caller read at a time; the check time is stamped only once that read is
+    # done, so a fresh stamp always pairs with the config the read produced.
+    # ``_protocol_config_read_started_at`` is the ``_clock`` time at which the
+    # read in flight started (``None``: no read in flight); it is set and
+    # cleared under the lock. The lock is not re-entrant: a backend must not
+    # call ``protocol_config`` from inside its read (such a call would wait out
+    # the bound and get the last known config).
     _protocol_config: ClassVar[DanoProtocolConfig] = PINNED_PROTOCOL_CONFIG
     _protocol_config_checked_at: ClassVar[float | None] = None
+    _protocol_config_read_started_at: ClassVar[float | None] = None
+    _protocol_config_lock: ClassVar[threading.Lock] = threading.Lock()
 
     # Platform fee rate lives in a SEPARATE protocol-config UTxO
     # (constants.ts: PROTOCOL_CONFIG_OUT_REF_*). It is required for
@@ -507,6 +526,15 @@ class DanoCLMMState(AbstractConstantLiquidityPoolState):
         return "Dano"
 
     @classmethod
+    def _protocol_config_is_fresh(cls) -> bool:
+        """Whether the last read completed less than the cache TTL ago."""
+        checked_at = cls._protocol_config_checked_at
+        return (
+            checked_at is not None
+            and _clock() - checked_at < PROTOCOL_CONFIG_CACHE_TTL_SECONDS
+        )
+
+    @classmethod
     def protocol_config(cls) -> DanoProtocolConfig:
         """The current protocol config, located through the backend by its NFT.
 
@@ -514,19 +542,60 @@ class DanoCLMMState(AbstractConstantLiquidityPoolState):
         ``PROTOCOL_CONFIG_CACHE_TTL_SECONDS``. Without a backend, or when the
         backend has no answer, the last known config is kept (initially
         :data:`PINNED_PROTOCOL_CONFIG`).
+
+        One caller reads at a time. A caller arriving while a read is in flight
+        waits for it until ``PROTOCOL_CONFIG_READ_WAIT_SECONDS`` after that
+        read started, and returns the config it produced. A caller whose wait
+        runs out, or that arrives once the bound has already passed, returns
+        the last known config without reading (in the latter case without
+        waiting at all), and leaves the check time as it was, so the config
+        still counts as due for a read. A hung read therefore stalls the
+        callers that follow it for one bound in total, not one bound each.
         """
-        checked_at = cls._protocol_config_checked_at
-        now = _clock()
-        if (
-            checked_at is not None
-            and now - checked_at < PROTOCOL_CONFIG_CACHE_TTL_SECONDS
-        ):
+        if cls._protocol_config_is_fresh():
             return cls._protocol_config
         try:
             backend = get_backend()
         except ValueError:
             return cls._protocol_config
-        cls._protocol_config_checked_at = now
+        wait = PROTOCOL_CONFIG_READ_WAIT_SECONDS
+        started_at = cls._protocol_config_read_started_at
+        if started_at is not None:
+            # A read is in flight: wait only for what is left of its bound.
+            wait -= _clock() - started_at
+            if wait <= 0:
+                return cls._protocol_config
+        lock = cls._protocol_config_lock
+        if not lock.acquire(timeout=wait):
+            # The read in flight outlasted the wait: answer from the cache
+            # rather than stall behind it.
+            return cls._protocol_config
+        try:
+            # A read may have completed while this caller waited for the lock.
+            if cls._protocol_config_is_fresh():
+                return cls._protocol_config
+            cls._protocol_config_read_started_at = _clock()
+            try:
+                # A failed or empty read returns normally (see
+                # ``_read_protocol_config``) and is stamped like a completed one,
+                # so it is not repeated within the TTL.
+                cls._read_protocol_config(backend)
+                # Stamped only once the read has finished, so the stamp is never
+                # fresh ahead of the config it covers. A read interrupted by a
+                # ``BaseException`` leaves the check time as it was.
+                cls._protocol_config_checked_at = _clock()
+            finally:
+                cls._protocol_config_read_started_at = None
+            return cls._protocol_config
+        finally:
+            lock.release()
+
+    @classmethod
+    def _read_protocol_config(cls, backend: AbstractBackend) -> None:
+        """Read the protocol config through ``backend`` into the cache.
+
+        No answer, or a failed read, leaves the last known config in place.
+        """
         try:
             ref = backend.get_datum_from_address(
                 address=Address.decode(PROTOCOL_CONFIG_ADDRESS_MAINNET),
@@ -538,17 +607,16 @@ class DanoCLMMState(AbstractConstantLiquidityPoolState):
                 or ref.tx_hash is None
                 or ref.tx_index is None
             ):
-                return cls._protocol_config
+                return
             platform_fee_rate, swap_fee = _parse_protocol_config_datum(ref.datum_cbor)
         except Exception:  # noqa: BLE001 - a failed read keeps the last known config
             _logger.warning("Dano protocol config lookup failed", exc_info=True)
-            return cls._protocol_config
+            return
         cls._protocol_config = DanoProtocolConfig(
             out_ref=(ref.tx_hash, ref.tx_index),
             platform_fee_rate=platform_fee_rate,
             swap_fee=swap_fee,
         )
-        return cls._protocol_config
 
     def batcher_fee(
         self,
@@ -1266,3 +1334,20 @@ class DanoCLMMState(AbstractConstantLiquidityPoolState):
         return 2 * (Decimal(self.reserve_a) / Decimal(10**6)).quantize(
             Decimal(1) / Decimal(10**6),
         )
+
+
+def _reset_protocol_config_lock_in_child() -> None:
+    """Give a forked child process a free protocol-config lock.
+
+    A fork copies the lock in whatever state it is in, but only the forking
+    thread survives in the child: a lock held by any other thread would stay
+    held forever there. The child starts with a new lock and no read in flight.
+    """
+    DanoCLMMState._protocol_config_lock = threading.Lock()
+    DanoCLMMState._protocol_config_read_started_at = None
+
+
+# ``os.register_at_fork`` is not available on every platform (e.g. Windows,
+# which has no fork).
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_protocol_config_lock_in_child)
